@@ -183,7 +183,8 @@ proceso, sin daemon ni Python):
   encendido (se reinicia el pipeline en caliente: pausa breve mientras carga el motor). La
   pestana **Filtro de voz** esta oculta en la build de produccion de Windows
   (`SHOW_VOICE_FILTER=false`; el codigo del filtro sigue en el motor/daemon de Linux).
-- **Actualizador** (solo Windows): pie de ventana con `v0.4.0` y "Buscar actualizacion";
+- **Actualizador** (solo Windows): pie de ventana con `v0.4.1` e icono de actualizacion (el
+  texto solo aparece al pasar el raton o mientras trabaja; punto accent si hay version nueva);
   comprobacion automatica al arrancar. El script `windows/updater/updater.ps1` (incrustado
   en el exe) consulta por defecto la ultima release de GitHub del repo o un manifiesto JSON
   (`update_url` en `ui.json` o `PURRFECTMIC_UPDATE_URL`), compara versiones, descarga el
@@ -204,7 +205,7 @@ proceso, sin daemon ni Python):
 - **Artefactos**: `dist_windows/PurrfectMicSetup.exe` (instalador Inno Setup con
   `PurrfectMic.exe`, modelos, runtime, VB-CABLE oficial y scripts de renombrado).
 - **Verificado en Windows 11 build 26300 (27/12/2026)**: compilacion nativa de la app
-  (Rust 1.101 MSVC); instalador 0.4.0 generado y probado (instalacion silenciosa, renombrado
+  (Rust 1.101 MSVC); instalador 0.4.1 generado y probado (instalacion silenciosa, renombrado
   de endpoints, desinstalacion que restaura nombres y conserva los predeterminados);
   `examples/win_smoke.rs` (`loop`, `engine`, `switch`, `e2e` con voz TTS) confirma el bucle de
   audio, la deteccion `PurrfectMic`/`PurrfectMic Mic`, el motor DPDFNet8 entregando audio en

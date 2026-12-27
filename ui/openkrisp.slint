@@ -1562,6 +1562,9 @@ export component Tray inherits SystemTrayIcon {
     callback toggle-requested();
     callback quit-requested();
 
+    // Click o doble click en el icono de la bandeja: restaurar/mostrar la ventana.
+    clicked => { root.show-requested(); }
+
     Menu {
         MenuItem {
             title: "Mostrar PurrfectMic";
