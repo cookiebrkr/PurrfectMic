@@ -137,7 +137,11 @@ fn load_config() -> UiConfig {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    if !matches!(cfg.engine.as_str(), "dpdf" | "dsp") {
+    if !matches!(cfg.engine.as_str(), "dpdf" | "gpu" | "dsp") {
+        cfg.engine = "dpdf".into();
+    }
+    #[cfg(not(windows))]
+    if cfg.engine == "gpu" {
         cfg.engine = "dpdf".into();
     }
     if !matches!(cfg.voice_mode.as_str(), "off" | "exclude" | "only") {
@@ -1190,6 +1194,7 @@ fn main() {
         s.set_app_version(APP_VERSION.into());
         s.set_show_voice_filter(SHOW_VOICE_FILTER);
         s.set_show_updater(cfg!(windows));
+        s.set_show_gpu(cfg!(windows));
     }
 
     // Con el motor apagado, el adaptador sigue pasando el microfono crudo.
@@ -1242,7 +1247,11 @@ fn main() {
                 return;
             }
             let id = engine.as_str().to_string();
-            if !matches!(id.as_str(), "dpdf" | "dsp") {
+            if !matches!(id.as_str(), "dpdf" | "gpu" | "dsp") {
+                return;
+            }
+            #[cfg(not(windows))]
+            if id == "gpu" {
                 return;
             }
             let active = s.get_active();

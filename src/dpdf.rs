@@ -67,6 +67,20 @@ pub struct DpdfNet {
 
 impl DpdfNet {
     pub fn new(model_path: &Path, ort_lib: &Path, threads: usize) -> Result<Self> {
+        Self::new_with_gpu(model_path, ort_lib, threads, false)
+    }
+
+    /// Igual que `new`, pero ejecutando el modelo en la GPU con DirectML (solo Windows).
+    pub fn new_gpu(model_path: &Path, ort_lib: &Path, threads: usize) -> Result<Self> {
+        Self::new_with_gpu(model_path, ort_lib, threads, true)
+    }
+
+    pub fn new_with_gpu(
+        model_path: &Path,
+        ort_lib: &Path,
+        threads: usize,
+        gpu: bool,
+    ) -> Result<Self> {
         let env = global_env(ort_lib)?;
         let mut builder = Session::builder(env)
             .map_err(|e| anyhow!("Session::builder: {e}"))?
@@ -76,6 +90,22 @@ impl DpdfNet {
             .map_err(|e| anyhow!("inter_op_threads: {e}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow!("optimization_level: {e}"))?;
+        if gpu {
+            #[cfg(windows)]
+            {
+                let ep = ort::ep::DirectML::default()
+                    .with_device_id(0)
+                    .build()
+                    .error_on_failure();
+                builder = builder
+                    .with_execution_providers([ep])
+                    .map_err(|e| anyhow!("no se pudo activar DirectML (GPU): {e}"))?;
+            }
+            #[cfg(not(windows))]
+            {
+                bail!("el modo GPU solo está disponible en Windows");
+            }
+        }
         let session = builder
             .commit_from_file(model_path)
             .map_err(|e| anyhow!("no se pudo cargar el modelo {}: {e}", model_path.display()))?;

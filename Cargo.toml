@@ -1,6 +1,6 @@
 [package]
 name = "openkrisp"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 description = "Audio para microfonos simples: OpenKrisp"
 
@@ -32,7 +32,7 @@ libc = "0.2"
 libloading = "0.8"
 ndarray = "0.17"
 nnnoiseless = "0.5"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "directml"] }
 realfft = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

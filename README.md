@@ -34,7 +34,7 @@ En la ventana eliges el micrófono y pulsas el botón de encendido. En Discord, 
 La interfaz tiene:
 
 - Botón de encendido y medidores de entrada y salida.
-- Selector de motor (DPDFNet8 o DFN3) y de micrófono. Se pueden cambiar con el micrófono encendido: la app reinicia el audio por dentro y hay una pausa breve mientras carga el motor nuevo.
+- Selector de motor: DPDFNet8 (CPU), DPDFNet8 GPU (DirectML) o DFN3, y selector de micrófono. Se pueden cambiar con el micrófono encendido: la app reinicia el audio por dentro y hay una pausa breve mientras carga el motor nuevo. El modo GPU usa DirectML (Windows 10 1903+ / Windows 11 con placa compatible con DirectX 12) y libera CPU; la velocidad frente a CPU depende de la placa. Si no hay GPU/DirectML disponible, el modo GPU avisa con un error y se puede volver a DPDFNet8 en CPU.
 - Selector de micrófono: la barra muestra "Predeterminado" y los micrófonos favoritos, con un botón "+" que abre una ventana flotante con todos los micros disponibles y su nombre completo (si dos se llaman igual, aparecen numerados). La estrella marca un micro como favorito: queda fijo en la barra y la app lo usa. Los favoritos se guardan en `ui.json`.
 - Con el motor apagado, el adaptador virtual sigue recibiendo el micrófono crudo (sin procesar ni mejoras), para que las demás apps puedan seguir usando "PurrfectMic Mic" como si fuera el micro del sistema. Al encender el motor recibe la voz procesada.
 - Interruptor "Escucharse": devuelve por tu salida de audio real la voz procesada que se envía al micrófono virtual. Solo funciona con el micro encendido: con el motor apagado no se abre ningún audio de monitoreo, y al abrir la app siempre empieza apagado. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
@@ -98,7 +98,7 @@ En una prueba con voz sintética el motor procesó el audio y lo entregó en los
 ### Estructura
 
 - `src/win_engine.rs`: motor de Windows (WASAPI con `cpal`, DPDFNet/DFN3, mejoras de voz, Escucharse y paso directo del micro al adaptador con el motor apagado).
-- `src/dpdf.rs`, `src/denoise.rs`, `src/enhance.rs`, `src/fx.rs`, `src/speaker.rs`: procesado de audio.
+- `src/dpdf.rs`, `src/denoise.rs`, `src/enhance.rs`, `src/fx.rs`, `src/speaker.rs`: procesado de audio. DPDFNet8 usa ONNX Runtime con CPU o GPU DirectML según el motor elegido.
 - `src/bin/openkrisp-ui.rs` y `ui/openkrisp.slint`: interfaz.
 - `windows/vbcable/`: scripts para instalar VB-CABLE y renombrar sus dispositivos.
 - `windows/updater/updater.ps1`: actualizador (la app lo lleva incrustado).

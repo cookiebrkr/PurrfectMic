@@ -63,6 +63,8 @@ export global State {
     in-out property <int> tab: 0;
     // La pestana "Filtro de voz" se oculta en la build de produccion de Windows.
     in-out property <bool> show-voice-filter: true;
+    // El motor DPDFNet8 con GPU (DirectML) solo se muestra en Windows.
+    in-out property <bool> show-gpu: false;
     // Actualizador (solo Windows).
     in-out property <bool> show-updater: false;
     in-out property <string> app-version: "";
@@ -711,6 +713,13 @@ export component AppWindow inherits Window {
                         enabled: !State.busy;
                         divider: true;
                         clicked => { Actions.set-engine("dpdf"); }
+                    }
+                    if State.show-gpu : SegmentOneLine {
+                        label: "DPDFNet8 GPU";
+                        selected: State.engine == "gpu";
+                        enabled: !State.busy;
+                        divider: true;
+                        clicked => { Actions.set-engine("gpu"); }
                     }
                     SegmentOneLine {
                         label: "DFN3";
@@ -1402,7 +1411,7 @@ export component AppWindow inherits Window {
                     width: 360px;
                     height: 32px;
                     wrap: word-wrap;
-                    text: "Mayor calidad de voz. Añade unos 40 ms de retardo (ventana de 960 muestras a 48 kHz).";
+                    text: "Mayor calidad de voz (~40 ms en CPU). «DPDFNet8 GPU» usa la placa de video (DirectML) y libera CPU; la latencia depende del equipo.";
                     font-size: 11.5px;
                     color: Theme.muted;
                 }

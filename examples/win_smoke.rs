@@ -24,13 +24,15 @@ fn main() {
 
 #[cfg(windows)]
 mod imp {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 
+    use openkrisp::dpdf::DpdfNet;
     use openkrisp::win_engine;
 
     pub fn run() {
@@ -43,8 +45,9 @@ mod imp {
             "switch" => switch_test(),
             "monitor" => monitor_test(),
             "raw" => raw_test(),
+            "gpu" => gpu_test(),
             "e2e" => e2e_test(extra),
-            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch, monitor, raw o e2e <wav>)")),
+            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch, monitor, raw, gpu o e2e <wav>)")),
         };
         if let Err(e) = result {
             eprintln!("FALLO: {e}");
@@ -510,6 +513,126 @@ mod imp {
             return Err("quit dejo el paso directo activo".into());
         }
         println!("[raw] OK: el adaptador sigue pasando el micro crudo con el motor apagado");
+        Ok(())
+    }
+
+    /// Modo GPU (DirectML): misma salida que DPDFNet8 en CPU y arranque del motor "gpu".
+    fn gpu_test() -> Result<(), String> {
+        let root = std::env::var_os("OPENKRISP_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let find = |rels: &[&str]| -> Option<PathBuf> {
+            rels.iter().map(|r| root.join(r)).find(|p| p.is_file())
+        };
+        let model = find(&[
+            "winbuild/purrfectmic/models/dpdfnet8_48khz_hr.onnx",
+            "models/dpdfnet8_48khz_hr.onnx",
+            "windows/models/dpdfnet8_48khz_hr.onnx",
+        ])
+        .ok_or("no se encontró dpdfnet8_48khz_hr.onnx (define OPENKRISP_ROOT)")?;
+        let dll = find(&["runtime/win-x86_64/onnxruntime.dll", "onnxruntime.dll"])
+            .ok_or("no se encontró onnxruntime.dll (define OPENKRISP_ROOT)")?;
+        println!("[gpu] modelo={}  ort={}", model.display(), dll.display());
+
+        // Señal sintética de 2 s (tonos + ruido) para comparar CPU y GPU.
+        let mut signal = Vec::with_capacity(96_000);
+        let mut seed = 0x1234_5678u32;
+        for i in 0..96_000usize {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 0.15;
+            let t = i as f32 / 48_000.0;
+            let v = 0.25 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                + 0.12 * (2.0 * std::f32::consts::PI * 720.0 * t).sin()
+                + noise;
+            signal.push(v * (0.6 + 0.4 * (2.0 * std::f32::consts::PI * 3.0 * t).sin()));
+        }
+
+        let t0 = Instant::now();
+        let mut cpu = DpdfNet::new(&model, &dll, 2).map_err(|e| format!("CPU: {e:#}"))?;
+        let load_cpu = t0.elapsed();
+        let mut out_cpu = Vec::new();
+        let t1 = Instant::now();
+        cpu.process(&signal, &mut out_cpu).map_err(|e| format!("CPU process: {e:#}"))?;
+        let run_cpu = t1.elapsed();
+
+        let t2 = Instant::now();
+        let mut gpu = DpdfNet::new_gpu(&model, &dll, 2).map_err(|e| format!("GPU: {e:#}"))?;
+        let load_gpu = t2.elapsed();
+        let mut out_gpu = Vec::new();
+        let t3 = Instant::now();
+        gpu.process(&signal, &mut out_gpu).map_err(|e| format!("GPU process: {e:#}"))?;
+        let run_gpu = t3.elapsed();
+
+        // Segunda pasada (sin carga de sesion ni compilacion inicial) para ver velocidad real.
+        let mut warm_cpu = Vec::new();
+        let t4 = Instant::now();
+        cpu.process(&signal, &mut warm_cpu).map_err(|e| format!("CPU process 2: {e:#}"))?;
+        let run_cpu2 = t4.elapsed();
+        let mut warm_gpu = Vec::new();
+        let t5 = Instant::now();
+        gpu.process(&signal, &mut warm_gpu).map_err(|e| format!("GPU process 2: {e:#}"))?;
+        let run_gpu2 = t5.elapsed();
+        println!("[gpu] segunda pasada: CPU {:?} | GPU {:?}", run_cpu2, run_gpu2);
+
+        if out_cpu.len() != out_gpu.len() {
+            return Err(format!(
+                "tamaños distintos: cpu={} gpu={}",
+                out_cpu.len(),
+                out_gpu.len()
+            ));
+        }
+        let sig_rms = (out_cpu.iter().map(|x| x * x).sum::<f32>() / out_cpu.len().max(1) as f32).sqrt();
+        let diff_rms = (out_cpu
+            .iter()
+            .zip(&out_gpu)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / out_cpu.len().max(1) as f32)
+            .sqrt();
+        let max_diff = out_cpu
+            .iter()
+            .zip(&out_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "[gpu] CPU: carga {:?}, proceso {:?} | GPU: carga {:?}, proceso {:?}",
+            load_cpu, run_cpu, load_gpu, run_gpu
+        );
+        println!(
+            "[gpu] salida cpu={} muestras rms={sig_rms:.5}  diferencia rms={diff_rms:.6} max={max_diff:.6}",
+            out_cpu.len()
+        );
+        if sig_rms > 1e-4 && diff_rms / sig_rms > 0.05 {
+            return Err(format!(
+                "la salida GPU difiere demasiado de la CPU (rms diff {diff_rms:.5} vs señal {sig_rms:.5})"
+            ));
+        }
+
+        // Arranque real del motor con engine "gpu" y entrada virtual (como en e2e).
+        let host = cpal::default_host();
+        let virt_in = find_device(&host, true, &["purrfectmic mic", "purrfectmic"])?;
+        let virt_name = virt_in.to_string();
+        let start = win_engine::handle_request(
+            serde_json::json!({
+                "cmd": "start",
+                "engine": "gpu",
+                "model": "dpdfnet8_48khz_hr",
+                "preset": "podcast",
+                "source": virt_name
+            }),
+            Duration::from_secs(75),
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        println!("[gpu] start motor gpu -> ok={:?} engine={:?} mensaje={:?}", start.get("ok"), start.get("engine"), start.get("message"));
+        if start.get("ok").and_then(|v| v.as_bool()) != Some(true)
+            || start.get("engine").and_then(|v| v.as_str()) != Some("gpu")
+        {
+            return Err("el motor no arrancó en modo GPU".into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = win_engine::handle_request(serde_json::json!({"cmd": "stop"}), Duration::from_secs(10));
+        let _ = win_engine::handle_request(serde_json::json!({"cmd": "quit"}), Duration::from_secs(10));
+        println!("[gpu] OK: DirectML ejecuta DPDFNet8 en GPU y el motor 'gpu' arranca");
         Ok(())
     }
 

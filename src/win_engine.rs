@@ -577,7 +577,7 @@ fn resolve_resources(engine: &str, model: &str) -> Result<Resources> {
         &["runtime/win-x86_64", "runtime/windows-x86_64", "windows/runtime"],
     )
     .context("falta onnxruntime.dll junto a la aplicación")?;
-    let dpdf_model = if engine == "dpdf" {
+    let dpdf_model = if engine == "dpdf" || engine == "gpu" {
         let m = if model.starts_with("dpdfnet") {
             model
         } else {
@@ -1120,14 +1120,14 @@ impl WinEngine {
         let engine = req
             .get("engine")
             .and_then(Value::as_str)
-            .filter(|s| *s == "dpdf" || *s == "dsp")
+            .filter(|s| *s == "dpdf" || *s == "gpu" || *s == "dsp")
             .unwrap_or("dpdf")
             .to_string();
         let model = req
             .get("model")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(if engine == "dpdf" {
+            .unwrap_or(if engine == "dpdf" || engine == "gpu" {
                 "dpdfnet8_48khz_hr"
             } else {
                 "dfn3"
@@ -1218,9 +1218,17 @@ impl WinEngine {
         let th_fx = fx_shared.clone();
         let thread = thread::spawn(move || {
             let built = (|| -> Result<Processor> {
-                let (dpdf, denoiser) = if th_engine == "dpdf" {
-                    let d = DpdfNet::new(&th_res.dpdf_model, &th_res.ort_dll, 2)
-                        .with_context(|| format!("cargar DPDFNet {}", th_res.dpdf_model.display()))?;
+                let is_dpdf = th_engine == "dpdf" || th_engine == "gpu";
+                let (dpdf, denoiser) = if is_dpdf {
+                    let d = if th_engine == "gpu" {
+                        DpdfNet::new_gpu(&th_res.dpdf_model, &th_res.ort_dll, 2).with_context(
+                            || format!("cargar DPDFNet GPU {}", th_res.dpdf_model.display()),
+                        )?
+                    } else {
+                        DpdfNet::new(&th_res.dpdf_model, &th_res.ort_dll, 2).with_context(|| {
+                            format!("cargar DPDFNet {}", th_res.dpdf_model.display())
+                        })?
+                    };
                     (Some(d), None)
                 } else {
                     let den =
@@ -1228,7 +1236,7 @@ impl WinEngine {
                     let chain = VoiceChain::wrap(den, Preset::parse(&th_preset)?);
                     (None, Some(chain))
                 };
-                let gate = if th_engine == "dpdf" && !th_voice.is_empty() {
+                let gate = if is_dpdf && !th_voice.is_empty() {
                     Some(SpeakerGate::new(
                         &th_res,
                         &th_voice,

@@ -40,9 +40,13 @@ USO
   Audio)".
 - En Discord, Zoom, Meet, OBS, etc. elige como microfono:
       "PurrfectMic Mic (PurrfectMic Virtual Audio)"
-- El motor por defecto es DPDFNet8 48 kHz (~40 ms). DFN3 es una alternativa mas liviana
-  (~10 ms). Puedes cambiar de motor o de microfono con el microfono encendido: la app
-  reinicia el audio en caliente y se corta un momento mientras carga el motor nuevo.
+- El motor por defecto es DPDFNet8 48 kHz en CPU (~40 ms). Tambien puedes elegir
+  "DPDFNet8 GPU" (usa la placa de video con DirectML; necesita Windows 10 1903 o
+  posterior, Windows 11 y una GPU compatible con DirectX 12) o DFN3 (~10 ms). El modo
+  GPU libera CPU; la latencia depende de la placa. Si DirectML no esta disponible
+  aparece un aviso y puedes volver a DPDFNet8 en CPU. Puedes cambiar de motor o de
+  microfono con el microfono encendido: la app reinicia el audio en caliente y se corta
+  un momento mientras carga el motor nuevo.
 - "Escucharse" te devuelve por tu salida de audio real la voz procesada que se envia al
   microfono virtual. Solo funciona con el microfono encendido: con el motor apagado no
   se reproduce nada. Arranca apagado cada vez que abres la app y se corta solo al apagar
