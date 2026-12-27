@@ -40,7 +40,10 @@ slint::include_modules!();
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct UiConfig {
+    /// Algoritmo: "dpdf" o "dsp" (DFN3).
     engine: String,
+    /// Usar DPDFNet8 en GPU (DirectML) cuando el motor es DPDFNet8. Por defecto si.
+    gpu_enabled: bool,
     source: String,
     fx: FxConfig,
     voice_mode: String,
@@ -55,6 +58,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             engine: "dpdf".into(),
+            gpu_enabled: true,
             source: String::new(),
             fx: FxConfig::default(),
             voice_mode: "off".into(),
@@ -137,12 +141,18 @@ fn load_config() -> UiConfig {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    if !matches!(cfg.engine.as_str(), "dpdf" | "gpu" | "dsp") {
+    // Migracion desde versiones anteriores: "gpu" era un motor aparte; ahora es
+    // DPDFNet8 con el interruptor "Modo GPU".
+    if cfg.engine == "gpu" {
+        cfg.engine = "dpdf".into();
+        cfg.gpu_enabled = true;
+    }
+    if !matches!(cfg.engine.as_str(), "dpdf" | "dsp") {
         cfg.engine = "dpdf".into();
     }
     #[cfg(not(windows))]
-    if cfg.engine == "gpu" {
-        cfg.engine = "dpdf".into();
+    {
+        cfg.gpu_enabled = false;
     }
     if !matches!(cfg.voice_mode.as_str(), "off" | "exclude" | "only") {
         cfg.voice_mode = "off".into();
@@ -580,6 +590,41 @@ fn default_model(engine: &str) -> &'static str {
     }
 }
 
+/// Motor que se envia al daemon/motor: DPDFNet8 usa "gpu" o "dpdf" segun el interruptor.
+fn effective_engine(algorithm: &str, gpu_enabled: bool) -> &'static str {
+    if algorithm == "dsp" {
+        "dsp"
+    } else if gpu_enabled && cfg!(windows) {
+        "gpu"
+    } else {
+        "dpdf"
+    }
+}
+
+/// Lleva el estado de la UI a partir del motor que responde ("dpdf", "gpu" o "dsp").
+fn sync_engine_state(s: &State, reply_engine: &str) {
+    match reply_engine {
+        "gpu" => {
+            if s.get_engine().as_str() != "dpdf" || !s.get_gpu_enabled() {
+                s.set_engine("dpdf".into());
+                s.set_gpu_enabled(true);
+            }
+        }
+        "dpdf" => {
+            if s.get_engine().as_str() != "dpdf" || s.get_gpu_enabled() {
+                s.set_engine("dpdf".into());
+                s.set_gpu_enabled(false);
+            }
+        }
+        "dsp" => {
+            if s.get_engine().as_str() != "dsp" {
+                s.set_engine("dsp".into());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_fx(ui: &AppWindow, fx: &FxConfig) {
     let s = ui.global::<State>();
     s.set_fx_gain(fx.gain_db);
@@ -675,18 +720,21 @@ fn send_start(
         return false;
     }
     let fx = fx_from_state(ui);
-    let engine = s.get_engine().to_string();
+    let algorithm = s.get_engine().to_string();
+    let gpu_enabled = s.get_gpu_enabled();
+    let engine = effective_engine(&algorithm, gpu_enabled).to_string();
     let mode = s.get_voice_mode().to_string();
     {
         let mut c = cfg.borrow_mut();
-        c.engine = engine.clone();
+        c.engine = algorithm.clone();
+        c.gpu_enabled = gpu_enabled;
         c.source = s.get_source_id().to_string();
         c.voice_mode = mode.clone();
         c.fx = fx.clone();
     }
     let files: Vec<String> = cfg.borrow().voice_files.clone();
     // En Windows la version de produccion no muestra el filtro de voz: nunca se envia.
-    let use_voice = SHOW_VOICE_FILTER && engine != "dsp" && mode != "off";
+    let use_voice = SHOW_VOICE_FILTER && algorithm != "dsp" && mode != "off";
     if use_voice {
         if files.is_empty() {
             set_toast(ui, deadline, "Añade o graba una muestra de voz para el filtro", true);
@@ -1182,6 +1230,7 @@ fn main() {
         let s = ui.global::<State>();
         let c = cfg.borrow();
         s.set_engine(c.engine.as_str().into());
+        s.set_gpu_enabled(c.gpu_enabled);
         s.set_source_id(c.source.as_str().into());
         s.set_mics(mics_model(&pairs, &c.fav_mics));
         s.set_fav_mics(fav_mics_model(&pairs, &c.fav_mics));
@@ -1247,11 +1296,7 @@ fn main() {
                 return;
             }
             let id = engine.as_str().to_string();
-            if !matches!(id.as_str(), "dpdf" | "gpu" | "dsp") {
-                return;
-            }
-            #[cfg(not(windows))]
-            if id == "gpu" {
+            if !matches!(id.as_str(), "dpdf" | "dsp") {
                 return;
             }
             let active = s.get_active();
@@ -1274,6 +1319,43 @@ fn main() {
             }
             #[cfg(unix)]
             let _ = (&cmd_tx, &busy);
+        });
+    }
+    {
+        let ui_weak = ui_weak.clone();
+        let cfg = cfg.clone();
+        let cmd_tx = cmd_tx.clone();
+        let busy = busy.clone();
+        let deadline = deadline.clone();
+        actions.on_gpu_changed(move |enabled| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let s = ui.global::<State>();
+            if s.get_busy() {
+                return;
+            }
+            if s.get_engine().as_str() != "dpdf" {
+                return;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (&cmd_tx, &busy, &deadline);
+                s.set_gpu_enabled(false);
+                return;
+            }
+            #[cfg(windows)]
+            {
+                if cfg.borrow().gpu_enabled == enabled {
+                    s.set_gpu_enabled(enabled);
+                    return;
+                }
+                s.set_gpu_enabled(enabled);
+                cfg.borrow_mut().gpu_enabled = enabled;
+                save_config(&cfg.borrow());
+                if s.get_active() {
+                    // Cambio en vivo entre GPU y CPU para DPDFNet8.
+                    send_start(&ui, &cfg, &cmd_tx, &busy, &deadline, "Cambiando modo…");
+                }
+            }
         });
     }
     {
@@ -1649,9 +1731,7 @@ fn main() {
                             s.set_active(reply.active);
                             if reply.active {
                                 if let Some(e) = &reply.engine {
-                                    if s.get_engine().as_str() != e.as_str() {
-                                        s.set_engine(e.as_str().into());
-                                    }
+                                    sync_engine_state(&s, e.as_str());
                                 }
                             }
                         }
@@ -1671,7 +1751,7 @@ fn main() {
                             Ok(reply) => {
                                 s.set_active(true);
                                 if let Some(e) = &reply.engine {
-                                    s.set_engine(e.as_str().into());
+                                    sync_engine_state(&s, e.as_str());
                                 }
                                 s.set_level_in(level_to_ui(reply.level_in.unwrap_or(0.0)));
                                 s.set_level_out(level_to_ui(reply.level_out.unwrap_or(0.0)));

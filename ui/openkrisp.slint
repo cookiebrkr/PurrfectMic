@@ -42,7 +42,9 @@ export global State {
     in-out property <bool> active: false;
     in-out property <bool> busy: false;
     in-out property <string> busy-text: "Iniciando…";
+    // Motor: "dpdf" (DPDFNet8) o "dsp" (DFN3). El modo GPU se controla con gpu-enabled.
     in-out property <string> engine: "dpdf";
+    in-out property <bool> gpu-enabled: true;
     in-out property <string> source-id: "";
     in-out property <[MicOption]> mics;
     in-out property <[MicOption]> fav-mics;
@@ -76,6 +78,7 @@ export global State {
 export global Actions {
     callback toggle-power();
     callback set-engine(string);
+    callback gpu-changed(bool);
     callback select-mic(string);
     callback toggle-favorite-mic(string);
     callback refresh-mics();
@@ -688,6 +691,27 @@ export component AppWindow inherits Window {
             color: Theme.muted;
         }
 
+        // Interruptor GPU/CPU para DPDFNet8 (a la derecha de MOTOR). Por defecto GPU.
+        if State.show-gpu : Switch {
+            x: 224px;
+            y: 162px;
+            enabled: !State.busy && State.engine == "dpdf";
+            checked <=> State.gpu-enabled;
+            toggled(v) => { Actions.gpu-changed(v); }
+        }
+        if State.show-gpu : Text {
+            x: 268px;
+            y: 163px;
+            width: 100px;
+            height: 18px;
+            vertical-alignment: center;
+            text: "Modo GPU";
+            font-size: 12.5px;
+            font-weight: 500;
+            color: State.gpu-enabled && State.engine == "dpdf" ? Theme.accent : Theme.text-2;
+            opacity: State.engine == "dpdf" ? 1 : 0.55;
+        }
+
         // Mismas pildoras que el selector de microfono (contenedor 400x32 + SegmentOneLine).
         Rectangle {
             x: 20px;
@@ -713,13 +737,6 @@ export component AppWindow inherits Window {
                         enabled: !State.busy;
                         divider: true;
                         clicked => { Actions.set-engine("dpdf"); }
-                    }
-                    if State.show-gpu : SegmentOneLine {
-                        label: "DPDFNet8 GPU";
-                        selected: State.engine == "gpu";
-                        enabled: !State.busy;
-                        divider: true;
-                        clicked => { Actions.set-engine("gpu"); }
                     }
                     SegmentOneLine {
                         label: "DFN3";
@@ -1411,7 +1428,7 @@ export component AppWindow inherits Window {
                     width: 360px;
                     height: 32px;
                     wrap: word-wrap;
-                    text: "Mayor calidad de voz (~40 ms en CPU). «DPDFNet8 GPU» usa la placa de video (DirectML) y libera CPU; la latencia depende del equipo.";
+                    text: "Mayor calidad de voz (~40 ms en CPU). El interruptor «Modo GPU» usa la placa de video (DirectML) y libera CPU; la latencia depende del equipo.";
                     font-size: 11.5px;
                     color: Theme.muted;
                 }
