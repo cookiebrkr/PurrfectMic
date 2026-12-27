@@ -183,7 +183,7 @@ proceso, sin daemon ni Python):
   encendido (se reinicia el pipeline en caliente: pausa breve mientras carga el motor). La
   pestana **Filtro de voz** esta oculta en la build de produccion de Windows
   (`SHOW_VOICE_FILTER=false`; el codigo del filtro sigue en el motor/daemon de Linux).
-- **Actualizador** (solo Windows): pie de ventana con `v0.4.2` e icono de actualizacion (el
+- **Actualizador** (solo Windows): pie de ventana con `v0.4.3` e icono de actualizacion (el
   texto solo aparece al pasar el raton o mientras trabaja; punto accent si hay version nueva);
   comprobacion automatica al arrancar. El script `windows/updater/updater.ps1` (incrustado
   en el exe) consulta por defecto la ultima release de GitHub del repo o un manifiesto JSON
@@ -205,14 +205,14 @@ proceso, sin daemon ni Python):
 - **Artefactos**: `dist_windows/PurrfectMicSetup.exe` (instalador Inno Setup con
   `PurrfectMic.exe`, modelos, runtime, VB-CABLE oficial y scripts de renombrado).
 - **Verificado en Windows 11 build 26300 (27/12/2026)**: compilacion nativa de la app
-  (Rust 1.101 MSVC); instalador 0.4.2 generado y probado (instalacion silenciosa, renombrado
+  (Rust 1.101 MSVC); instalador 0.4.3 generado y probado (instalacion silenciosa, renombrado
   de endpoints, desinstalacion que restaura nombres y conserva los predeterminados);
   `examples/win_smoke.rs` (`loop`, `engine`, `switch`, `e2e` con voz TTS) confirma el bucle de
   audio, la deteccion `PurrfectMic`/`PurrfectMic Mic`, el motor DPDFNet8 entregando audio en
   el endpoint renombrado y el cambio de motor en caliente; en la app instalada se probaron
   con la UI real: encender/apagar, cambio DPDFNet8 <-> DFN3 en vivo, cambio de microfono en
   vivo, Restablecer FX en vivo, Ganancia hasta +50 dB, pestana Filtro de voz oculta y el
-  actualizador (auto-comprobacion contra un manifiesto local -> "Actualizar a v0.4.2" ->
+  actualizador (auto-comprobacion contra un manifiesto local -> "Actualizar a v0.4.3" ->
   descarga -> SHA-256 -> cierre de la app -> instalacion silenciosa -> reapertura).
   **Pendiente**: prueba de audio real con un micro fisico hablando (el test `engine` sin voz
   da salida ~0, como es esperable) y publicar las releases para que el actualizador por
@@ -264,7 +264,7 @@ Exe e instalador regenerados (dist_windows/OpenKrisp.exe y OpenKrispSetup.exe).
   **PurrfectMic** (diseno plano oscuro aprobado, 440x708, ventana sin marco con cabecera propia
   arrastrable/minimizar/cerrar, controles segmentados y sliders planos), compilada a Rust con
   Slint 1.19 (winit + femtovg, respaldo software).
-- Incluye: boton de encendido con estado y tiempo al aire, medidores Entrada/Salida en vivo,
+- Incluye: boton de encendido con estado, medidores Entrada/Salida en vivo,
   selector de motor (DPDFNet8, DFN3), chips de microfono PipeWire con boton
   Actualizar, pestana **Mejoras de voz** (Ganancia -12..+50 dB, Cuerpo/Claridad/Aire +-6 dB,
   Compresion 0-100 %, Limitador -1 dBFS, Restablecer) y pestana **Filtro de voz** en Linux

@@ -56,7 +56,6 @@ export global State {
     in-out property <bool> fx-limiter: true;
     in-out property <float> level-in: 0;
     in-out property <float> level-out: 0;
-    in-out property <string> uptime-text: "";
     in-out property <string> toast: "";
     in-out property <bool> toast-error: false;
     in-out property <int> tab: 0;
@@ -601,11 +600,7 @@ export component AppWindow inherits Window {
             width: 310px;
             height: 26px;
             vertical-alignment: center;
-            text: State.busy
-                ? State.busy-text
-                : State.active
-                ? "Micrófono activo" + (State.uptime-text != "" ? " · " + State.uptime-text : "")
-                : "Listo para hablar";
+            text: State.busy ? State.busy-text : State.active ? "Micrófono activo" : "Listo para hablar";
             font-size: 20px;
             font-weight: 700;
             color: Theme.text;

@@ -186,7 +186,6 @@ struct Reply {
     ok: bool,
     active: bool,
     engine: Option<String>,
-    uptime_s: Option<u64>,
     level_in: Option<f32>,
     level_out: Option<f32>,
     #[allow(dead_code)]
@@ -563,14 +562,6 @@ fn level_to_ui(rms: f32) -> f32 {
     }
     let db = 20.0 * rms.max(1e-5).log10();
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
-}
-
-fn format_uptime(secs: u64) -> String {
-    if secs >= 3600 {
-        format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
-    } else {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
-    }
 }
 
 type CfgRef = Rc<RefCell<UiConfig>>;
@@ -1498,11 +1489,9 @@ fn main() {
                         if reply.active {
                             s.set_level_in(level_to_ui(reply.level_in.unwrap_or(0.0)));
                             s.set_level_out(level_to_ui(reply.level_out.unwrap_or(0.0)));
-                            s.set_uptime_text(format_uptime(reply.uptime_s.unwrap_or(0)).into());
                         } else {
                             s.set_level_in(0.0);
                             s.set_level_out(0.0);
-                            s.set_uptime_text("".into());
                         }
                     }
                     UiEvent::StartDone(res) => {
@@ -1515,7 +1504,6 @@ fn main() {
                                 if let Some(e) = &reply.engine {
                                     s.set_engine(e.as_str().into());
                                 }
-                                s.set_uptime_text(format_uptime(reply.uptime_s.unwrap_or(0)).into());
                                 s.set_level_in(level_to_ui(reply.level_in.unwrap_or(0.0)));
                                 s.set_level_out(level_to_ui(reply.level_out.unwrap_or(0.0)));
                             }
@@ -1534,7 +1522,6 @@ fn main() {
                                 s.set_active(false);
                                 s.set_level_in(0.0);
                                 s.set_level_out(0.0);
-                                s.set_uptime_text("".into());
                             }
                             Err(msg) => {
                                 set_toast(&ui, &deadline, msg, true);
