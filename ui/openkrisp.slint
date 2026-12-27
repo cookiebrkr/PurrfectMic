@@ -10,6 +10,7 @@ import "../assets/fonts/SpaceGrotesk-Bold.ttf";
 export struct MicOption {
     id: string,
     label: string,
+    favorite: bool,
 }
 
 export struct VoiceFile {
@@ -44,6 +45,7 @@ export global State {
     in-out property <string> engine: "dpdf";
     in-out property <string> source-id: "";
     in-out property <[MicOption]> mics;
+    in-out property <[MicOption]> fav-mics;
     in-out property <[VoiceFile]> voice-files;
     in-out property <string> voice-mode: "off";
     in-out property <bool> recording: false;
@@ -73,6 +75,7 @@ export global Actions {
     callback toggle-power();
     callback set-engine(string);
     callback select-mic(string);
+    callback toggle-favorite-mic(string);
     callback refresh-mics();
     callback fx-changed();
     callback fx-committed();
@@ -123,6 +126,45 @@ component SegmentOneLine inherits Rectangle {
         vertical-alignment: center;
         text: root.label;
         font-size: 13px;
+        font-weight: 600;
+        color: root.selected ? Theme.accent-ink : Theme.text;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MicPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 100%;
+    property <length> natural-width: txt.preferred-width + 26px;
+    width: min(max(natural-width, 92px), 168px);
+    border-radius: 7px;
+    background: root.selected
+        ? Theme.accent
+        : (touch.has-hover && root.enabled ? Theme.surface-2 : Theme.surface);
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : Theme.stroke;
+    opacity: root.enabled ? 1 : 0.55;
+    animate background { duration: 140ms; }
+
+    txt := Text {
+        x: 12px;
+        y: 0;
+        width: parent.width - 24px;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.label;
+        font-size: 12.5px;
         font-weight: 600;
         color: root.selected ? Theme.accent-ink : Theme.text;
         overflow: elide;
@@ -465,6 +507,7 @@ export component AppWindow inherits Window {
     default-font-family: "IBM Plex Sans";
     default-font-size: 13px;
     property <bool> help-open: false;
+    property <bool> mic-open: false;
 
     backdrop := Rectangle {
         width: 100%;
@@ -525,7 +568,10 @@ export component AppWindow inherits Window {
             }
             help_touch := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.help-open = !root.help-open; }
+                clicked => {
+                    root.mic-open = false;
+                    root.help-open = !root.help-open;
+                }
             }
         }
 
@@ -736,30 +782,73 @@ export component AppWindow inherits Window {
             }
         }
 
-        Rectangle {
+        // Barra de microfono: Predeterminado + favoritos + boton "+" (abre la lista completa).
+        HorizontalLayout {
             x: 20px;
             y: 270px;
             width: 400px;
             height: 32px;
-            border-radius: 7px;
-            background: Theme.stroke;
+            spacing: 6px;
+
+            Flickable {
+                horizontal-stretch: 1;
+                min-width: 362px;
+                max-width: 362px;
+                height: 32px;
+                content-width: max(self.width, fav_row.width);
+                content-height: 32px;
+                content-x: 0px;
+                interactive: true;
+                mouse-drag-pan-enabled: true;
+
+                fav_row := HorizontalLayout {
+                    height: 32px;
+                    spacing: 6px;
+                    width: self.preferred-width;
+
+                    MicPill {
+                        label: "Predeterminado";
+                        selected: State.source-id == "";
+                        enabled: !State.busy;
+                        clicked => { Actions.select-mic(""); }
+                    }
+                    for f in State.fav-mics : MicPill {
+                        label: f.label;
+                        selected: State.source-id == f.id;
+                        enabled: !State.busy;
+                        clicked => { Actions.select-mic(f.id); }
+                    }
+                }
+            }
 
             Rectangle {
-                x: 1px;
-                y: 1px;
-                width: parent.width - 2px;
-                height: parent.height - 2px;
-                border-radius: 6px;
-                clip: true;
+                width: 32px;
+                height: 32px;
+                border-radius: 7px;
+                background: plus_touch.has-hover && !State.busy ? Theme.surface-2 : Theme.surface;
+                border-width: 1px;
+                border-color: root.mic-open ? Theme.accent : Theme.stroke;
+                opacity: State.busy ? 0.55 : 1;
+                animate background { duration: 140ms; }
 
-                HorizontalLayout {
-                    spacing: 0;
-                    for m[index] in State.mics : SegmentOneLine {
-                        label: m.label;
-                        selected: State.source-id == m.id;
-                        enabled: !State.busy;
-                        divider: index < State.mics.length - 1;
-                        clicked => { Actions.select-mic(m.id); }
+                Text {
+                    x: 0;
+                    y: 0;
+                    width: 100%;
+                    height: 100%;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: "+";
+                    font-size: 21px;
+                    font-weight: 500;
+                    color: root.mic-open || plus_touch.has-hover ? Theme.accent : Theme.text;
+                }
+                plus_touch := TouchArea {
+                    enabled: !State.busy;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.help-open = false;
+                        root.mic-open = !root.mic-open;
                     }
                 }
             }
@@ -1477,6 +1566,195 @@ export component AppWindow inherits Window {
                     text: "Recorta los picos a -1 dBFS para evitar saturación. Actívalo o desactívalo con el interruptor.";
                     font-size: 11.5px;
                     color: Theme.muted;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ ventana flotante de microfonos (+)
+        if root.mic-open : Rectangle {
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.58);
+
+            mic_scrim := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.mic-open = false; }
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 64px;
+                width: 400px;
+                height: 504px;
+                border-radius: 12px;
+                background: #1a2024;
+                border-width: 1px;
+                border-color: #344148;
+                drop-shadow-color: rgba(0, 0, 0, 0.55);
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+
+                mic_card_touch := TouchArea { }
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    width: 300px;
+                    height: 18px;
+                    vertical-alignment: center;
+                    text: "MICRÓFONOS DISPONIBLES";
+                    font-size: 11px;
+                    font-weight: 600;
+                    letter-spacing: 1.4px;
+                    color: Theme.muted;
+                }
+                Text {
+                    x: 340px;
+                    y: 14px;
+                    width: 44px;
+                    height: 24px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    text: "cerrar";
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: mic_close_touch.has-hover ? Theme.text : Theme.muted;
+                }
+                mic_close_touch := TouchArea {
+                    x: 330px;
+                    y: 8px;
+                    width: 58px;
+                    height: 34px;
+                    mouse-cursor: pointer;
+                    clicked => { root.mic-open = false; }
+                }
+                Text {
+                    x: 20px;
+                    y: 40px;
+                    width: 360px;
+                    height: 18px;
+                    vertical-alignment: center;
+                    text: "Elige el micrófono que usará la app. La ★ lo guarda en favoritos.";
+                    font-size: 11px;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+
+                Rectangle { x: 20px; y: 64px; width: 360px; height: 1px; background: #2a3035; }
+
+                if State.mics.length == 0 : Text {
+                    x: 20px;
+                    y: 84px;
+                    width: 360px;
+                    height: 40px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: "No hay micrófonos disponibles";
+                    font-size: 12px;
+                    color: Theme.muted;
+                }
+                if State.mics.length > 0 : Flickable {
+                    x: 12px;
+                    y: 72px;
+                    width: 376px;
+                    height: 380px;
+                    content-width: self.width;
+                    content-height: State.mics.length * 46px;
+                    content-x: 0px;
+                    content-y: 0px;
+                    interactive: true;
+                    mouse-drag-pan-enabled: true;
+
+                    for m[index] in State.mics : Rectangle {
+                        y: index * 46px;
+                        width: parent.width;
+                        height: 42px;
+                        border-radius: 7px;
+                        background: m.id == State.source-id
+                            ? Theme.accent-dim
+                            : (row_touch.has-hover && !State.busy ? Theme.surface-2 : transparent);
+                        border-width: 1px;
+                        border-color: m.id == State.source-id ? Theme.accent-sub : transparent;
+
+                        Rectangle {
+                            x: 10px;
+                            y: 17px;
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.accent;
+                            visible: m.id == State.source-id;
+                        }
+
+                        Text {
+                            x: m.id == State.source-id ? 24px : 12px;
+                            y: 2px;
+                            width: parent.width - 68px;
+                            height: parent.height - 4px;
+                            vertical-alignment: center;
+                            text: m.label;
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: m.id == State.source-id ? Theme.accent : Theme.text;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            x: parent.width - 40px;
+                            y: 5px;
+                            width: 32px;
+                            height: 32px;
+                            border-radius: 7px;
+                            background: star_touch.has-hover && !State.busy
+                                ? (m.favorite ? rgba(92, 230, 200, 0.18) : Theme.surface-2)
+                                : transparent;
+
+                            Text {
+                                x: 0;
+                                y: 0;
+                                width: 100%;
+                                height: 100%;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                text: m.favorite ? "★" : "☆";
+                                font-size: 17px;
+                                color: m.favorite ? Theme.accent : (star_touch.has-hover ? Theme.text : Theme.muted);
+                            }
+                            star_touch := TouchArea {
+                                enabled: !State.busy;
+                                mouse-cursor: pointer;
+                                clicked => { Actions.toggle-favorite-mic(m.id); }
+                            }
+                        }
+
+                        row_touch := TouchArea {
+                            x: 0;
+                            y: 0;
+                            width: parent.width - 42px;
+                            height: 100%;
+                            enabled: !State.busy;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                Actions.select-mic(m.id);
+                                root.mic-open = false;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    x: 20px;
+                    y: 466px;
+                    width: 360px;
+                    height: 26px;
+                    vertical-alignment: center;
+                    text: "Los favoritos aparecen como botones al lado de Predeterminado.";
+                    font-size: 11px;
+                    color: Theme.muted;
+                    overflow: elide;
                 }
             }
         }

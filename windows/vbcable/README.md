@@ -13,6 +13,7 @@ El adaptador (el dispositivo raíz) pasa de `VB-Audio Virtual Cable` a `Purrfect
 
 - El driver es VB-CABLE y está firmado por Microsoft. No hay que desactivar Secure Boot ni `testsigning`, ni reiniciar en modo de pruebas.
 - La app busca primero una salida que contenga `purrfectmic` y oculta de la lista de micrófonos cualquier endpoint que contenga `purrfectmic` o `cable output`. Tampoco usa nunca el micro virtual como micro real ni como salida de "Escucharse" (`is_virtual_endpoint` en `src/win_engine.rs`).
+- Con el motor apagado, la app sigue escribiendo el micro real en `PurrfectMic`, así que `PurrfectMic Mic` lleva el micro crudo a las demás apps. Con el motor encendido lleva la voz procesada.
 - VB-CABLE también expone `CABLE In 16ch`, una variante de 16 canales. Esa no se toca.
 
 ## Archivos

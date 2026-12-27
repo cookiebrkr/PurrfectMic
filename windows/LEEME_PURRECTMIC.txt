@@ -28,8 +28,14 @@ INSTALACION
 
 USO
 ---
-- Elige tu microfono real en la ventana (o deja "Por defecto"). La app nunca usa el
-  microfono virtual como micro de captura.
+- La barra de microfono muestra "Predeterminado" y tus favoritos. El boton "+" abre una
+  ventana flotante con el nombre completo de todos los microfonos disponibles; pulsa la
+  estrella para marcar uno como favorito (queda fijo en la barra y la app lo usa). La app
+  nunca usa el microfono virtual como micro de captura.
+- Con el motor apagado, el adaptador "PurrfectMic" sigue pasando el microfono crudo a
+  "PurrfectMic Mic" (sin procesar ni mejoras), asi que las demas apps pueden seguir
+  usando PurrfectMic como microfono aunque el motor este apagado. Al encender el motor
+  reciben la voz procesada.
 - Pulsa el boton de encendido. La voz procesada sale por "PurrfectMic (PurrfectMic Virtual
   Audio)".
 - En Discord, Zoom, Meet, OBS, etc. elige como microfono:

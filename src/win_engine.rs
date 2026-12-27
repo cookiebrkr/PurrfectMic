@@ -207,19 +207,11 @@ fn device_id(dev: &Device) -> String {
         .unwrap_or_else(|_| dev.to_string())
 }
 
-fn device_label(dev: &Device) -> String {
-    let mut label = dev.to_string();
-    if label.chars().count() > 32 {
-        label = label.chars().take(31).collect::<String>() + "…";
-    }
-    label
-}
-
 pub fn list_input_devices() -> Vec<(String, String)> {
     let host = default_host();
-    let mut out = Vec::new();
+    let mut raw = Vec::<(String, String)>::new();
     let Ok(devices) = host.input_devices() else {
-        return out;
+        return raw;
     };
     for dev in devices {
         let name = dev.to_string();
@@ -228,12 +220,29 @@ pub fn list_input_devices() -> Vec<(String, String)> {
             continue;
         }
         let id = device_id(&dev);
-        if out.iter().any(|(i, _): &(String, String)| i == &id) {
+        if raw.iter().any(|(i, _): &(String, String)| i == &id) {
             continue;
         }
-        out.push((id, device_label(&dev)));
+        raw.push((id, name));
     }
-    out
+    // Etiqueta completa (sin recortar) y, si dos micros se llaman exactamente igual,
+    // se numeran para poder distinguirlos en la lista de la app.
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    for (_, label) in &raw {
+        *counts.entry(label.clone()).or_default() += 1;
+    }
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    raw.into_iter()
+        .map(|(id, label)| {
+            if counts.get(&label).copied().unwrap_or(0) > 1 {
+                let n = seen.entry(label.clone()).or_insert(0);
+                *n += 1;
+                (id, format!("{label} ({n})"))
+            } else {
+                (id, label)
+            }
+        })
+        .collect()
 }
 
 /// True para los endpoints del micrófono virtual (PurrfectMic / VB-CABLE). Nunca deben
@@ -907,11 +916,21 @@ struct ActivePipeline {
     voice_count: usize,
 }
 
+/// Paso directo del micro real al adaptador virtual cuando el motor esta apagado:
+/// "PurrfectMic Mic" sigue recibiendo el micro crudo para el resto de apps.
+struct RawPass {
+    _capture: Stream,
+    _output: Stream,
+}
+
 // ------------------------------------------------------------------ motor / IPC en proceso
 
 #[derive(Default)]
 struct WinEngine {
     active: Option<ActivePipeline>,
+    passthrough: Option<RawPass>,
+    /// Microfono elegido en la UI (para el paso directo con el motor apagado).
+    source: Option<String>,
     monitor: bool,
     fx: FxConfig,
 }
@@ -943,6 +962,8 @@ struct WinReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     monitor: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    passthrough: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
 
@@ -953,6 +974,7 @@ impl WinEngine {
             active: self.active.is_some(),
             fx: Some(self.fx.clone()),
             monitor: Some(self.monitor),
+            passthrough: Some(self.passthrough.is_some()),
             ..Default::default()
         };
         if let Some(p) = &self.active {
@@ -989,8 +1011,58 @@ impl WinEngine {
         }
     }
 
+    fn stop_passthrough(&mut self) {
+        self.passthrough.take();
+    }
+
+    fn start_passthrough(&mut self, source: Option<&str>) -> Result<()> {
+        self.stop_passthrough();
+        let host = default_host();
+        let in_dev = match select_input_device(&host, source) {
+            Ok(dev) => dev,
+            Err(e) if source.is_some() => {
+                // Si el micro guardado ya no esta disponible, usar el micro real por defecto
+                // para que el adaptador no se quede mudo.
+                eprintln!(
+                    "[purrfectmic-win] micro seleccionado no disponible ({e:#}); usando el predeterminado"
+                );
+                select_input_device(&host, None)?
+            }
+            Err(e) => return Err(e),
+        };
+        let out_dev = select_virtual_output(&host)?;
+        let queue = AudioQueue::new(OUT_SR as usize * 2);
+        let output = build_output_stream(&out_dev, queue.clone())?;
+        let capture = build_capture_stream(&in_dev, queue)?;
+        self.passthrough = Some(RawPass {
+            _capture: capture,
+            _output: output,
+        });
+        Ok(())
+    }
+
+    /// Con el motor apagado, deja el micro crudo pasando al adaptador virtual.
+    fn ensure_passthrough(&mut self) -> Result<()> {
+        if self.active.is_some() || self.passthrough.is_some() {
+            return Ok(());
+        }
+        let src = self.source.clone();
+        self.start_passthrough(src.as_deref())
+    }
+
+    fn set_source(&mut self, source: Option<String>) -> Result<()> {
+        self.source = source;
+        if self.active.is_some() {
+            // Con el motor activo, la fuente se cambia con "start" (reinicio en caliente).
+            return Ok(());
+        }
+        let src = self.source.clone();
+        self.start_passthrough(src.as_deref())
+    }
+
     fn stop_all(&mut self) {
         self.stop_pipeline();
+        self.stop_passthrough();
         self.monitor = false;
     }
 
@@ -1113,6 +1185,7 @@ impl WinEngine {
             }
         }
 
+        self.source = source.clone();
         self.stop_all();
         self.fx = fx.clone();
         self.monitor = false;
@@ -1269,11 +1342,32 @@ impl WinEngine {
         match cmd {
             "start" => match self.start(req) {
                 Ok(()) => self.status_reply(),
-                Err(e) => self.error_reply(format!("{e:#}")),
+                Err(e) => {
+                    // Aunque el motor falle al arrancar, el adaptador sigue pasando el micro crudo.
+                    if let Err(pe) = self.ensure_passthrough() {
+                        eprintln!("[purrfectmic-win] paso directo: {pe:#}");
+                    }
+                    self.error_reply(format!("{e:#}"))
+                }
             },
             "stop" => {
                 self.stop_all();
+                if let Err(e) = self.ensure_passthrough() {
+                    eprintln!("[purrfectmic-win] paso directo: {e:#}");
+                }
                 self.status_reply()
+            }
+            "set_source" => {
+                let source = req
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match self.set_source(source) {
+                    Ok(()) => self.status_reply(),
+                    Err(e) => self.error_reply(format!("no se pudo usar el micrófono: {e:#}")),
+                }
             }
             "set_fx" => {
                 if let Some(v) = req.get("fx") {

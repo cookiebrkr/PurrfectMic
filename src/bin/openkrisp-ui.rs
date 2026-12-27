@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use slint::{ModelRc, Timer, TimerMode, VecModel};
+use slint::{Model, ModelRc, Timer, TimerMode, VecModel};
 
 use openkrisp::fx::FxConfig;
 
@@ -45,6 +45,8 @@ struct UiConfig {
     fx: FxConfig,
     voice_mode: String,
     voice_files: Vec<String>,
+    /// IDs de microfonos favoritos (se muestran como botones junto a "Predeterminado").
+    fav_mics: Vec<String>,
     /// URL del origen de actualizaciones (vacio = GitHub Releases de PurrfectMic).
     update_url: String,
 }
@@ -57,6 +59,7 @@ impl Default for UiConfig {
             fx: FxConfig::default(),
             voice_mode: "off".into(),
             voice_files: Vec::new(),
+            fav_mics: Vec::new(),
             update_url: String::new(),
         }
     }
@@ -490,19 +493,60 @@ fn list_sources() -> Vec<(String, String)> {
 
 // ------------------------------------------------------------------ modelos Slint
 
-fn mics_model(pairs: &[(String, String)]) -> ModelRc<MicOption> {
-    let mut opts = Vec::with_capacity(pairs.len() + 1);
-    opts.push(MicOption {
-        id: "".into(),
-        label: "Por defecto".into(),
-    });
-    for (name, label) in pairs {
-        opts.push(MicOption {
+fn mics_model(pairs: &[(String, String)], favs: &[String]) -> ModelRc<MicOption> {
+    let opts: Vec<MicOption> = pairs
+        .iter()
+        .map(|(name, label)| MicOption {
             id: name.as_str().into(),
             label: label.as_str().into(),
-        });
-    }
+            favorite: favs.iter().any(|f| f == name),
+        })
+        .collect();
     ModelRc::new(VecModel::from(opts))
+}
+
+fn fav_mics_model(pairs: &[(String, String)], favs: &[String]) -> ModelRc<MicOption> {
+    let opts: Vec<MicOption> = favs
+        .iter()
+        .filter_map(|id| {
+            pairs.iter().find(|(pid, _)| pid == id).map(|(pid, label)| MicOption {
+                id: pid.as_str().into(),
+                label: label.as_str().into(),
+                favorite: true,
+            })
+        })
+        .collect();
+    ModelRc::new(VecModel::from(opts))
+}
+
+/// Reconstruye los modelos de microfonos (lista completa y favoritos) a partir del
+/// modelo actual, sin volver a enumerar dispositivos.
+fn refresh_mic_models(ui: &AppWindow, favs: &[String]) {
+    let s = ui.global::<State>();
+    let current: Vec<MicOption> = s.get_mics().iter().collect();
+    let all: Vec<MicOption> = current
+        .iter()
+        .map(|m| MicOption {
+            id: m.id.clone(),
+            label: m.label.clone(),
+            favorite: favs.iter().any(|f| f.as_str() == m.id.as_str()),
+        })
+        .collect();
+    let pinned: Vec<MicOption> = favs
+        .iter()
+        .filter_map(|id| {
+            current
+                .iter()
+                .find(|m| m.id.as_str() == id.as_str())
+                .map(|m| MicOption {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    favorite: true,
+                })
+        })
+        .collect();
+    s.set_mics(ModelRc::new(VecModel::from(all)));
+    s.set_fav_mics(ModelRc::new(VecModel::from(pinned)));
 }
 
 fn file_label(path: &str) -> String {
@@ -591,6 +635,8 @@ enum Cmd {
     Start(StartPayload),
     Stop,
     SetMonitor { enabled: bool, source: Option<String> },
+    /// Microfono elegido para el paso directo micro -> adaptador con el motor apagado.
+    SetSource { source: Option<String>, startup: bool },
     Quit,
 }
 
@@ -715,6 +761,53 @@ fn trigger_toggle(
         return;
     }
     send_start(ui, cfg, cmd_tx, busy, deadline, "Iniciando…");
+}
+
+/// Cambia el microfono en uso: lo marca como favorito para que aparezca en la barra,
+/// lo guarda en ui.json y, si el motor esta encendido en Windows, reinicia el audio en vivo.
+fn select_mic(
+    ui: &AppWindow,
+    cfg: &CfgRef,
+    cmd_tx: &mpsc::Sender<Cmd>,
+    busy: &Arc<AtomicBool>,
+    deadline: &Deadline,
+    id: String,
+) {
+    let s = ui.global::<State>();
+    if s.get_busy() {
+        return;
+    }
+    if id == s.get_source_id().as_str() {
+        return;
+    }
+    #[cfg(unix)]
+    if s.get_active() {
+        set_toast(ui, deadline, "Apaga el microfono para cambiar de entrada", true);
+        return;
+    }
+    s.set_source_id(id.as_str().into());
+    {
+        let mut c = cfg.borrow_mut();
+        c.source = id.clone();
+        if !id.is_empty() && !c.fav_mics.contains(&id) {
+            c.fav_mics.push(id.clone());
+        }
+        save_config(&c);
+    }
+    let favs = cfg.borrow().fav_mics.clone();
+    refresh_mic_models(ui, &favs);
+    #[cfg(windows)]
+    if s.get_active() {
+        send_start(ui, cfg, cmd_tx, busy, deadline, "Cambiando entrada…");
+    } else {
+        // Motor apagado: el adaptador pasa el micro crudo del micro recien elegido.
+        let _ = cmd_tx.send(Cmd::SetSource {
+            source: if id.is_empty() { None } else { Some(id) },
+            startup: false,
+        });
+    }
+    #[cfg(unix)]
+    let _ = (cmd_tx, busy);
 }
 
 #[cfg(unix)]
@@ -954,6 +1047,35 @@ fn spawn_workers(
                             let _ = ev_tx.send(UiEvent::MonitorFailed(format!("{e:#}")));
                         }
                     }
+                    #[cfg(windows)]
+                    Cmd::SetSource { source, startup } => {
+                        let res = (|| -> Result<()> {
+                            ensure_daemon()?;
+                            let req = serde_json::json!({
+                                "cmd": "set_source",
+                                "source": source,
+                            });
+                            match request(req, Duration::from_secs(10))? {
+                                Some(r) if r.ok => Ok(()),
+                                Some(r) => bail!(r
+                                    .message
+                                    .unwrap_or_else(|| "no se pudo usar el microfono".into())),
+                                None => bail!("daemon no disponible"),
+                            }
+                        })();
+                        if let Err(e) = res {
+                            if startup {
+                                eprintln!("[purrfectmic-ui] paso directo del micro: {e:#}");
+                            } else {
+                                let _ = ev_tx.send(UiEvent::Toast {
+                                    text: format!("No se pudo usar el micrófono: {e:#}"),
+                                    error: true,
+                                });
+                            }
+                        }
+                    }
+                    #[cfg(unix)]
+                    Cmd::SetSource { .. } => {}
                     Cmd::Quit => {
                         let _ = request(serde_json::json!({ "cmd": "quit" }), Duration::from_secs(6));
                         let _ = slint::invoke_from_event_loop(|| {
@@ -1001,10 +1123,32 @@ fn spawn_workers(
 
 fn main() {
     let mut pairs = list_sources();
+    if pairs.is_empty() {
+        // reintento unico por si el audio del sistema estaba arrancando
+        thread::sleep(Duration::from_millis(120));
+        pairs = list_sources();
+    }
     let mut config = load_config();
     let mut cfg_changed = false;
     if !config.source.is_empty() && !pairs.iter().any(|(id, _)| id == &config.source) {
         config.source.clear();
+        cfg_changed = true;
+    }
+    let before_favs = config.fav_mics.len();
+    let mut favs: Vec<String> = Vec::new();
+    for id in config.fav_mics.drain(..) {
+        if !id.is_empty() && !favs.contains(&id) {
+            favs.push(id);
+        }
+    }
+    config.fav_mics = favs;
+    if config.fav_mics.len() != before_favs {
+        cfg_changed = true;
+    }
+    if !config.source.is_empty() && !config.fav_mics.contains(&config.source) {
+        // Si el micro guardado venia de una version anterior, se marca como favorito
+        // para que aparezca en la barra de microfonos.
+        config.fav_mics.push(config.source.clone());
         cfg_changed = true;
     }
     let before = config.voice_files.len();
@@ -1014,11 +1158,6 @@ fn main() {
     }
     if cfg_changed {
         save_config(&config);
-    }
-    if pairs.is_empty() {
-        // reintento unico por si PipeWire estaba arrancando
-        thread::sleep(Duration::from_millis(120));
-        pairs = list_sources();
     }
 
     let (ev_tx, ev_rx) = mpsc::channel::<UiEvent>();
@@ -1040,7 +1179,8 @@ fn main() {
         let c = cfg.borrow();
         s.set_engine(c.engine.as_str().into());
         s.set_source_id(c.source.as_str().into());
-        s.set_mics(mics_model(&pairs));
+        s.set_mics(mics_model(&pairs, &c.fav_mics));
+        s.set_fav_mics(fav_mics_model(&pairs, &c.fav_mics));
         s.set_voice_mode(c.voice_mode.as_str().into());
         s.set_voice_files(voice_model(&c.voice_files));
         // "Escucharse" siempre empieza apagado: no se restaura de la sesion anterior
@@ -1050,6 +1190,16 @@ fn main() {
         s.set_app_version(APP_VERSION.into());
         s.set_show_voice_filter(SHOW_VOICE_FILTER);
         s.set_show_updater(cfg!(windows));
+    }
+
+    // Con el motor apagado, el adaptador sigue pasando el microfono crudo.
+    #[cfg(windows)]
+    {
+        let src = cfg.borrow().source.clone();
+        let _ = cmd_tx.send(Cmd::SetSource {
+            source: if src.is_empty() { None } else { Some(src) },
+            startup: true,
+        });
     }
 
     // Actualizador: comprobacion automatica y silenciosa al arrancar (solo Windows).
@@ -1125,31 +1275,53 @@ fn main() {
         let deadline = deadline.clone();
         actions.on_select_mic(move |id| {
             let Some(ui) = ui_weak.upgrade() else { return };
+            select_mic(&ui, &cfg, &cmd_tx, &busy, &deadline, id.as_str().to_string());
+        });
+    }
+    {
+        let ui_weak = ui_weak.clone();
+        let cfg = cfg.clone();
+        let cmd_tx = cmd_tx.clone();
+        let busy = busy.clone();
+        let deadline = deadline.clone();
+        actions.on_toggle_favorite_mic(move |id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
             let s = ui.global::<State>();
             if s.get_busy() {
                 return;
             }
             let id = id.as_str().to_string();
-            let active = s.get_active();
-            #[cfg(unix)]
-            if active {
-                set_toast(&ui, &deadline, "Apaga el microfono para cambiar de entrada", true);
+            if id.is_empty() {
                 return;
             }
-            if id == s.get_source_id().as_str() {
-                return;
+            let was_fav = cfg.borrow().fav_mics.iter().any(|x| x == &id);
+            if was_fav {
+                let current = {
+                    let mut c = cfg.borrow_mut();
+                    c.fav_mics.retain(|x| x != &id);
+                    let current = c.source == id;
+                    save_config(&c);
+                    current
+                };
+                let favs = cfg.borrow().fav_mics.clone();
+                refresh_mic_models(&ui, &favs);
+                if current {
+                    // Si se quita de favoritos el micro en uso, se vuelve a Predeterminado.
+                    select_mic(&ui, &cfg, &cmd_tx, &busy, &deadline, String::new());
+                }
+            } else {
+                {
+                    let mut c = cfg.borrow_mut();
+                    if !c.fav_mics.contains(&id) {
+                        c.fav_mics.push(id.clone());
+                    }
+                    save_config(&c);
+                }
+                let favs = cfg.borrow().fav_mics.clone();
+                refresh_mic_models(&ui, &favs);
+                // Añadir a favoritos también lo deja en uso.
+                select_mic(&ui, &cfg, &cmd_tx, &busy, &deadline, id);
             }
-            s.set_source_id(id.as_str().into());
-            cfg.borrow_mut().source = id.clone();
-            save_config(&cfg.borrow());
-            #[cfg(windows)]
-            if active {
-                // Cambio de micro en vivo: reinicia el pipeline sin apagar el microfono.
-                send_start(&ui, &cfg, &cmd_tx, &busy, &deadline, "Cambiando entrada…");
-                return;
-            }
-            #[cfg(unix)]
-            let _ = (&cmd_tx, &busy);
         });
     }
     {
@@ -1562,15 +1734,52 @@ fn main() {
                         }
                     }
                     UiEvent::Sources(list) => {
+                        let s = ui.global::<State>();
+                        let mut changed = false;
+                        let mut source_cleared = false;
                         {
                             let mut c = cfg.borrow_mut();
                             if !c.source.is_empty() && !list.iter().any(|(id, _)| id == &c.source) {
                                 c.source.clear();
-                                save_config(&c);
-                                ui.global::<State>().set_source_id("".into());
+                                source_cleared = true;
+                                changed = true;
                             }
+                            // Los favoritos se conservan aunque el micro no este conectado en
+                            // este momento; solo se quitan duplicados.
+                            let before = c.fav_mics.len();
+                            let mut favs: Vec<String> = Vec::new();
+                            for id in c.fav_mics.drain(..) {
+                                if !id.is_empty() && !favs.contains(&id) {
+                                    favs.push(id);
+                                }
+                            }
+                            c.fav_mics = favs;
+                            if c.fav_mics.len() != before {
+                                changed = true;
+                            }
+                            if !c.source.is_empty() && !c.fav_mics.contains(&c.source) {
+                                let src = c.source.clone();
+                                c.fav_mics.push(src);
+                                changed = true;
+                            }
+                            if changed {
+                                save_config(&c);
+                            }
+                            if source_cleared {
+                                s.set_source_id("".into());
+                            }
+                            s.set_mics(mics_model(&list, &c.fav_mics));
+                            s.set_fav_mics(fav_mics_model(&list, &c.fav_mics));
                         }
-                        ui.global::<State>().set_mics(mics_model(&list));
+                        #[cfg(windows)]
+                        {
+                            // Reintentar el paso directo si el micro aparecio despues de abrir la app.
+                            let src = cfg.borrow().source.clone();
+                            let _ = cmd_tx.send(Cmd::SetSource {
+                                source: if src.is_empty() { None } else { Some(src) },
+                                startup: true,
+                            });
+                        }
                     }
                     UiEvent::VoicesPicked(paths) => {
                         let mut added = 0;

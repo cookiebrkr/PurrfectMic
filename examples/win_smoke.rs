@@ -42,8 +42,9 @@ mod imp {
             "engine" => engine_test(extra),
             "switch" => switch_test(),
             "monitor" => monitor_test(),
+            "raw" => raw_test(),
             "e2e" => e2e_test(extra),
-            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch, monitor o e2e <wav>)")),
+            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch, monitor, raw o e2e <wav>)")),
         };
         if let Err(e) = result {
             eprintln!("FALLO: {e}");
@@ -442,6 +443,73 @@ mod imp {
 
         let _ = call(serde_json::json!({"cmd": "quit"}), 10);
         println!("[monitor] OK: Escucharse solo funciona con el motor encendido y se corta al apagarlo");
+        Ok(())
+    }
+
+    /// Con el motor apagado, el adaptador virtual debe seguir recibiendo el microfono crudo.
+    fn raw_test() -> Result<(), String> {
+        let call = |req: serde_json::Value, secs: u64| -> Result<serde_json::Value, String> {
+            win_engine::handle_request(req, Duration::from_secs(secs))
+                .map_err(|e| format!("{e:#}"))
+        };
+        let flag = |v: &serde_json::Value, key: &str| -> bool {
+            v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
+        };
+        let host = cpal::default_host();
+        let virt_in = find_device(&host, true, &["purrfectmic mic", "purrfectmic"])?;
+        let virt_name = virt_in.to_string();
+
+        // 1) Motor apagado + set_source: paso directo activo, motor inactivo.
+        let on = call(
+            serde_json::json!({"cmd": "set_source", "source": virt_name}),
+            10,
+        )?;
+        println!("[raw] set_source con motor apagado -> {on}");
+        if !flag(&on, "ok") || flag(&on, "active") || !flag(&on, "passthrough") {
+            return Err("el paso directo no arranco con el motor apagado".into());
+        }
+
+        // 2) Arrancar el motor: manda el audio procesado y corta el paso directo.
+        let start = call(
+            serde_json::json!({
+                "cmd": "start",
+                "engine": "dpdf",
+                "model": "dpdfnet8_48khz_hr",
+                "preset": "podcast",
+                "source": virt_name
+            }),
+            75,
+        )?;
+        println!("[raw] start -> ok={:?} active={:?} passthrough={:?}", start.get("ok"), start.get("active"), start.get("passthrough"));
+        if !flag(&start, "ok") || !flag(&start, "active") || flag(&start, "passthrough") {
+            return Err("el motor no tomo el control del adaptador".into());
+        }
+
+        // 3) Apagar el motor: el adaptador vuelve al micro crudo.
+        let stop = call(serde_json::json!({"cmd": "stop"}), 10)?;
+        println!("[raw] stop -> {stop}");
+        if flag(&stop, "active") || !flag(&stop, "passthrough") {
+            return Err("al apagar el motor no se reanudo el paso directo".into());
+        }
+
+        // 4) Si hay un micro real, cambiar a Predeterminado tambien debe funcionar en caliente.
+        if !win_engine::list_input_devices().is_empty() {
+            let def = call(
+                serde_json::json!({"cmd": "set_source", "source": null}),
+                10,
+            )?;
+            println!("[raw] set_source (predeterminado) -> ok={:?} passthrough={:?}", def.get("ok"), def.get("passthrough"));
+            if !flag(&def, "ok") || !flag(&def, "passthrough") {
+                return Err("no se pudo pasar el micro predeterminado".into());
+            }
+        }
+
+        let q = call(serde_json::json!({"cmd": "quit"}), 10)?;
+        println!("[raw] quit -> passthrough={:?}", q.get("passthrough"));
+        if flag(&q, "passthrough") {
+            return Err("quit dejo el paso directo activo".into());
+        }
+        println!("[raw] OK: el adaptador sigue pasando el micro crudo con el motor apagado");
         Ok(())
     }
 

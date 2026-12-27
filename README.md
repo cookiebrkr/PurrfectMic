@@ -35,6 +35,8 @@ La interfaz tiene:
 
 - Botón de encendido y medidores de entrada y salida.
 - Selector de motor (DPDFNet8 o DFN3) y de micrófono. Se pueden cambiar con el micrófono encendido: la app reinicia el audio por dentro y hay una pausa breve mientras carga el motor nuevo.
+- Selector de micrófono: la barra muestra "Predeterminado" y los micrófonos favoritos, con un botón "+" que abre una ventana flotante con todos los micros disponibles y su nombre completo (si dos se llaman igual, aparecen numerados). La estrella marca un micro como favorito: queda fijo en la barra y la app lo usa. Los favoritos se guardan en `ui.json`.
+- Con el motor apagado, el adaptador virtual sigue recibiendo el micrófono crudo (sin procesar ni mejoras), para que las demás apps puedan seguir usando "PurrfectMic Mic" como si fuera el micro del sistema. Al encender el motor recibe la voz procesada.
 - Interruptor "Escucharse": devuelve por tu salida de audio real la voz procesada que se envía al micrófono virtual. Solo funciona con el micro encendido: con el motor apagado no se abre ningún audio de monitoreo, y al abrir la app siempre empieza apagado. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
 - Pestaña "Mejoras de voz", con cambios en vivo: Ganancia (-12 a +50 dB), Cuerpo (~180 Hz, ±6 dB), Claridad (~3,2 kHz, ±6 dB), Aire (~8,5 kHz, ±6 dB), Compresión (0 a 100 %, hasta 4:1 con umbral en -18 dB), Limitador a -1 dBFS y Restablecer. La ganancia alta sirve para micrófonos muy bajos; el limitador evita que la salida sature.
 - Botón "?" en la cabecera: abre una tarjeta con la latencia de cada motor y qué hace cada control de Mejoras.
@@ -95,7 +97,7 @@ En una prueba con voz sintética el motor procesó el audio y lo entregó en los
 
 ### Estructura
 
-- `src/win_engine.rs`: motor de Windows (WASAPI con `cpal`, DPDFNet/DFN3, mejoras de voz, Escucharse).
+- `src/win_engine.rs`: motor de Windows (WASAPI con `cpal`, DPDFNet/DFN3, mejoras de voz, Escucharse y paso directo del micro al adaptador con el motor apagado).
 - `src/dpdf.rs`, `src/denoise.rs`, `src/enhance.rs`, `src/fx.rs`, `src/speaker.rs`: procesado de audio.
 - `src/bin/openkrisp-ui.rs` y `ui/openkrisp.slint`: interfaz.
 - `windows/vbcable/`: scripts para instalar VB-CABLE y renombrar sus dispositivos.
