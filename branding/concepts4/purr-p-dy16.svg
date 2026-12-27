@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Purr P dy16</title>
+  <g fill="none" stroke="#000000" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke-width="26" d="M 60 218 V 104 A 68 68 0 0 1 196 104 A 68 68 0 0 1 60 104"/>
+    <path stroke-width="22" d="M 68 128 C 82 128 84 108 98 102 C 112 96 122 104 128 122 C 134 104 144 96 158 102 C 172 108 174 128 188 128"/>
+  </g>
+</svg>

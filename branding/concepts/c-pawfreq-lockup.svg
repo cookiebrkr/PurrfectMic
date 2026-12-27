@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 256" width="960" height="256" role="img" aria-labelledby="title">
+  <title id="title">PurrfectMic — PawFreq lockup (wordmark placeholder)</title>
+  <g transform="translate(20 26) scale(0.86)">
+    <g fill="#000000">
+      <rect x="40" y="84" width="30" height="74" rx="15"/>
+      <rect x="86" y="40" width="30" height="118" rx="15"/>
+      <rect x="140" y="40" width="30" height="118" rx="15"/>
+      <rect x="186" y="84" width="30" height="74" rx="15"/>
+      <path d="M 128 126 C 164 126 198 152 198 184 C 198 204 180 218 160 214 C 148 212 138 204 128 204 C 118 204 108 212 96 214 C 76 218 58 204 58 184 C 58 152 92 126 128 126 Z"/>
+    </g>
+  </g>
+  <text x="248" y="164" font-family="'IBM Plex Sans', sans-serif" font-size="108" font-weight="700" letter-spacing="-2" fill="#000000">PurrfectMic</text>
+</svg>

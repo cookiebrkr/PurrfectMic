@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 256" width="960" height="256" role="img" aria-labelledby="title">
+  <title id="title">PurrfectMic — Punto de Voz lockup (wordmark placeholder)</title>
+  <g transform="translate(34 34) scale(0.86)">
+    <path fill="none" stroke="#000000" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" d="M 54 218 V 71 Q 54 38 87 38 H 121 C 169 38 202 70 202 117 C 202 155 169 195 121 195 H 91"/>
+    <circle cx="126" cy="117" r="20" fill="#000000"/>
+  </g>
+  <text x="242" y="164" font-family="'IBM Plex Sans', sans-serif" font-size="108" font-weight="700" letter-spacing="-2" fill="#000000">PurrfectMic</text>
+</svg>

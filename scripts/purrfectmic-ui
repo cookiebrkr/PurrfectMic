@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+BIN="$ROOT/target/release/openkrisp-ui"
+DAEMON="$ROOT/target/release/openkrisp"
+if [[ ! -x "$BIN" || ! -x "$DAEMON" ]]; then
+  echo "[purrfectmic-ui] Compilando PurrfectMic (Rust + Slint, solo la primera vez)..." >&2
+  (cd "$ROOT" && source scripts/env.sh && cargo build --release --bin openkrisp --bin openkrisp-ui --bin openkrisp-dpdf-worker --bin openkrisp-spk-worker) >&2
+fi
+exec "$BIN" "$@"

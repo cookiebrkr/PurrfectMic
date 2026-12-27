@@ -1,0 +1,497 @@
+//! Prueba de humo del motor y del adaptador de audio en Windows.
+//!
+//! Uso:
+//!   cargo run --release --example win_smoke -- loop
+//!   cargo run --release --example win_smoke -- engine [micro]
+//!
+//! - `loop`: reproduce un tono de 440 Hz en la salida "PurrfectMic" y lo graba desde
+//!   "PurrfectMic Mic" (comprueba el cable virtual renombrado, sin DSP).
+//! - `engine`: lista las entradas visibles para la app, arranca el motor real
+//!   (DPDFNet8) con el micro indicado (o el que elija la app) y muestra el estado,
+//!   los niveles y el RMS capturado en "PurrfectMic Mic" durante unos segundos.
+//!
+//! En otros sistemas este ejemplo no hace nada.
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("win_smoke solo funciona en Windows");
+}
+
+#[cfg(windows)]
+fn main() {
+    imp::run();
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+
+    use openkrisp::win_engine;
+
+    pub fn run() {
+        let mut args = std::env::args().skip(1);
+        let mode = args.next().unwrap_or_else(|| "engine".to_string());
+        let extra = args.next();
+        let result = match mode.as_str() {
+            "loop" => loop_test(),
+            "engine" => engine_test(extra),
+            "switch" => switch_test(),
+            "e2e" => e2e_test(extra),
+            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch o e2e <wav>)")),
+        };
+        if let Err(e) = result {
+            eprintln!("FALLO: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    fn find_device(host: &Host, input: bool, needles: &[&str]) -> Result<Device, String> {
+        let devices: Vec<Device> = if input {
+            host.input_devices()
+                .map_err(|e| format!("enumerar entradas: {e}"))?
+                .collect()
+        } else {
+            host.output_devices()
+                .map_err(|e| format!("enumerar salidas: {e}"))?
+                .collect()
+        };
+        for dev in devices {
+            let name = dev.to_string().to_lowercase();
+            if needles.iter().any(|n| name.contains(n)) {
+                return Ok(dev);
+            }
+        }
+        Err(format!(
+            "no se encontró ningún dispositivo que contenga {needles:?} (¿instalaste VB-CABLE y ejecutaste rename-endpoints.ps1?)"
+        ))
+    }
+
+    fn build_tone<T>(dev: &Device, cfg: &StreamConfig, freq: f32) -> Result<Stream, cpal::Error>
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let channels = cfg.channels as usize;
+        let step = 2.0 * std::f32::consts::PI * freq / cfg.sample_rate as f32;
+        let mut phase = 0.0f32;
+        dev.build_output_stream::<T, _, _>(
+            cfg.clone(),
+            move |data: &mut [T], _| {
+                for frame in data.chunks_mut(channels) {
+                    let v = 0.25 * phase.sin();
+                    for s in frame.iter_mut() {
+                        *s = T::from_sample(v);
+                    }
+                    phase += step;
+                    if phase > 2.0 * std::f32::consts::PI {
+                        phase -= 2.0 * std::f32::consts::PI;
+                    }
+                }
+            },
+            |e| eprintln!("[smoke] error de salida: {e}"),
+            None,
+        )
+    }
+
+    fn build_capture<T>(
+        dev: &Device,
+        cfg: &StreamConfig,
+        rms_bits: Arc<AtomicU32>,
+        total: Arc<AtomicU64>,
+    ) -> Result<Stream, cpal::Error>
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        dev.build_input_stream::<T, _, _>(
+            cfg.clone(),
+            move |data: &[T], _| {
+                if data.is_empty() {
+                    return;
+                }
+                let mut acc = 0.0f32;
+                for s in data {
+                    let v: f32 = f32::from_sample(*s);
+                    acc += v * v;
+                }
+                rms_bits.store((acc / data.len() as f32).to_bits(), Ordering::Relaxed);
+                total.fetch_add(data.len() as u64, Ordering::Relaxed);
+            },
+            |e| eprintln!("[smoke] error de entrada: {e}"),
+            None,
+        )
+    }
+
+    fn open_tone(dev: &Device) -> Result<(Stream, StreamConfig), String> {
+        let supported = dev
+            .default_output_config()
+            .map_err(|e| format!("config de salida: {e}"))?;
+        let format = supported.sample_format();
+        let cfg: StreamConfig = supported.config();
+        let stream = match format {
+            SampleFormat::F32 => build_tone::<f32>(dev, &cfg, 440.0),
+            SampleFormat::F64 => build_tone::<f64>(dev, &cfg, 440.0),
+            SampleFormat::I16 => build_tone::<i16>(dev, &cfg, 440.0),
+            SampleFormat::U16 => build_tone::<u16>(dev, &cfg, 440.0),
+            SampleFormat::I32 => build_tone::<i32>(dev, &cfg, 440.0),
+            other => return Err(format!("formato de salida no soportado por el smoke test: {other:?}")),
+        }
+        .map_err(|e| format!("abrir salida: {e}"))?;
+        stream.play().map_err(|e| format!("play: {e}"))?;
+        Ok((stream, cfg))
+    }
+
+    fn open_capture(
+        dev: &Device,
+        rms_bits: Arc<AtomicU32>,
+        total: Arc<AtomicU64>,
+    ) -> Result<Stream, String> {
+        let supported = dev
+            .default_input_config()
+            .map_err(|e| format!("config de entrada: {e}"))?;
+        let format = supported.sample_format();
+        let cfg: StreamConfig = supported.config();
+        let stream = match format {
+            SampleFormat::F32 => build_capture::<f32>(dev, &cfg, rms_bits, total),
+            SampleFormat::F64 => build_capture::<f64>(dev, &cfg, rms_bits, total),
+            SampleFormat::I16 => build_capture::<i16>(dev, &cfg, rms_bits, total),
+            SampleFormat::U16 => build_capture::<u16>(dev, &cfg, rms_bits, total),
+            SampleFormat::I32 => build_capture::<i32>(dev, &cfg, rms_bits, total),
+            other => return Err(format!("formato de entrada no soportado por el smoke test: {other:?}")),
+        }
+        .map_err(|e| format!("abrir entrada: {e}"))?;
+        stream.play().map_err(|e| format!("play: {e}"))?;
+        Ok(stream)
+    }
+
+    fn loop_test() -> Result<(), String> {
+        let host = cpal::default_host();
+        let out_dev = find_device(&host, false, &["purrfectmic"])?;
+        let in_dev = find_device(&host, true, &["purrfectmic mic", "purrfectmic"])?;
+        println!("[loop] salida: {out_dev}");
+        println!("[loop] entrada: {in_dev}");
+
+        let rms_bits = Arc::new(AtomicU32::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let capture = open_capture(&in_dev, rms_bits.clone(), total.clone())?;
+        let (_tone, _cfg) = open_tone(&out_dev)?;
+
+        let mut best = 0.0f32;
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(250));
+            let rms = f32::from_bits(rms_bits.load(Ordering::Relaxed));
+            if rms > best {
+                best = rms;
+            }
+        }
+        let samples = total.load(Ordering::Relaxed);
+        println!(
+            "[loop] muestras capturadas={samples}  RMS máximo={best:.4}  (tono de entrada RMS≈0.177)"
+        );
+        drop(capture);
+        drop(_tone);
+        if samples == 0 {
+            return Err("no se capturaron muestras de 'PurrfectMic Mic'".into());
+        }
+        if best < 0.02 {
+            return Err(format!("el audio no llegó al cable (RMS máximo {best:.4})"));
+        }
+        println!("[loop] OK: el bucle por los endpoints renombrados funciona");
+        Ok(())
+    }
+
+    fn load_wav_mono(path: &str) -> Result<(Vec<f32>, u32), String> {
+        let mut reader =
+            hound::WavReader::open(path).map_err(|e| format!("abrir WAV {path}: {e}"))?;
+        let spec = reader.spec();
+        let channels = spec.channels.max(1) as usize;
+        let raw: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => reader
+                .samples::<f32>()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("leer WAV: {e}"))?,
+            hound::SampleFormat::Int => {
+                let scale = (1u64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+                reader
+                    .samples::<i32>()
+                    .map(|r| r.map(|s| s as f32 / scale))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("leer WAV: {e}"))?
+            }
+        };
+        let mono: Vec<f32> = raw
+            .chunks(channels)
+            .map(|c| c.iter().sum::<f32>() / c.len() as f32)
+            .collect();
+        Ok((mono, spec.sample_rate))
+    }
+
+    fn build_wav_player<T>(
+        dev: &Device,
+        cfg: &StreamConfig,
+        mono: Vec<f32>,
+        src_rate: u32,
+    ) -> Result<Stream, cpal::Error>
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let channels = cfg.channels as usize;
+        let ratio = src_rate as f64 / cfg.sample_rate as f64;
+        let mut pos = 0.0f64;
+        dev.build_output_stream::<T, _, _>(
+            cfg.clone(),
+            move |data: &mut [T], _| {
+                for frame in data.chunks_mut(channels) {
+                    let i = pos.floor() as usize;
+                    let v = if i + 1 < mono.len() {
+                        let frac = (pos - i as f64) as f32;
+                        mono[i] + (mono[i + 1] - mono[i]) * frac
+                    } else {
+                        0.0
+                    };
+                    for s in frame.iter_mut() {
+                        *s = T::from_sample(v);
+                    }
+                    if i + 1 < mono.len() {
+                        pos += ratio;
+                    }
+                }
+            },
+            |e| eprintln!("[smoke] error de salida WAV: {e}"),
+            None,
+        )
+    }
+
+    fn open_wav_player(dev: &Device, mono: Vec<f32>, src_rate: u32) -> Result<Stream, String> {
+        let supported = dev
+            .default_output_config()
+            .map_err(|e| format!("config de salida: {e}"))?;
+        let format = supported.sample_format();
+        let cfg: StreamConfig = supported.config();
+        let stream = match format {
+            SampleFormat::F32 => build_wav_player::<f32>(dev, &cfg, mono, src_rate),
+            SampleFormat::F64 => build_wav_player::<f64>(dev, &cfg, mono, src_rate),
+            SampleFormat::I16 => build_wav_player::<i16>(dev, &cfg, mono, src_rate),
+            SampleFormat::U16 => build_wav_player::<u16>(dev, &cfg, mono, src_rate),
+            SampleFormat::I32 => build_wav_player::<i32>(dev, &cfg, mono, src_rate),
+            other => return Err(format!("formato de salida no soportado: {other:?}")),
+        }
+        .map_err(|e| format!("abrir salida WAV: {e}"))?;
+        stream.play().map_err(|e| format!("play: {e}"))?;
+        Ok(stream)
+    }
+
+    /// Prueba completa sin micro real: el motor captura del propio cable virtual
+    /// ("PurrfectMic Mic"), procesa con DPDFNet8 y entrega en "PurrfectMic", mientras
+    /// se reproduce un WAV de voz en "PurrfectMic". Sirve para verificar de punta a punta
+    /// que el motor procesa y sale por los endpoints renombrados.
+    fn e2e_test(wav: Option<String>) -> Result<(), String> {
+        let wav = wav.ok_or("falta la ruta del WAV: win_smoke e2e <archivo.wav>")?;
+        let (mono, src_rate) = load_wav_mono(&wav)?;
+        println!("[e2e] WAV {wav}: {} muestras a {src_rate} Hz", mono.len());
+
+        let host = cpal::default_host();
+        let out_dev = find_device(&host, false, &["purrfectmic"])?;
+        let virt_in = find_device(&host, true, &["purrfectmic mic", "purrfectmic"])?;
+        let virt_name = virt_in.to_string();
+        println!("[e2e] el motor capturará de '{virt_name}' y enviará a '{out_dev}'");
+
+        let rms_bits = Arc::new(AtomicU32::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let virtual_capture = open_capture(&virt_in, rms_bits.clone(), total.clone())?;
+
+        let req = serde_json::json!({
+            "cmd": "start",
+            "engine": "dpdf",
+            "model": "dpdfnet8_48khz_hr",
+            "preset": "podcast",
+            "source": virt_name
+        });
+        let reply = win_engine::handle_request(req, Duration::from_secs(75))
+            .map_err(|e| format!("{e:#}"))?;
+        println!("[e2e] start -> {reply}");
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("el motor no arrancó (mira el mensaje de la respuesta)".into());
+        }
+
+        let player = open_wav_player(&out_dev, mono, src_rate)?;
+        let mut best = 0.0f32;
+        for i in 0..12 {
+            std::thread::sleep(Duration::from_millis(700));
+            let st = win_engine::handle_request(
+                serde_json::json!({"cmd": "status"}),
+                Duration::from_secs(5),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            let lin = st.get("level_in").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let lout = st.get("level_out").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rms = f32::from_bits(rms_bits.load(Ordering::Relaxed));
+            if rms > best {
+                best = rms;
+            }
+            println!(
+                "[e2e] t={}  level_in={lin:.5}  level_out={lout:.5}  rms_virtual_mic={rms:.5}",
+                i + 1
+            );
+        }
+        drop(player);
+        let _ = win_engine::handle_request(
+            serde_json::json!({"cmd": "stop"}),
+            Duration::from_secs(10),
+        );
+        let _ = win_engine::handle_request(
+            serde_json::json!({"cmd": "quit"}),
+            Duration::from_secs(10),
+        );
+        drop(virtual_capture);
+        println!(
+            "[e2e] muestras en 'PurrfectMic Mic'={}  RMS máximo={best:.5}",
+            total.load(Ordering::Relaxed)
+        );
+        if best < 0.005 {
+            return Err("no se detectó audio procesado en el micro virtual".into());
+        }
+        println!("[e2e] OK: el motor procesa y entrega audio en los endpoints renombrados");
+        Ok(())
+    }
+
+    /// Cambio de motor en caliente: inicia DPDFNet8, cambia a DFN3 con el pipeline ya activo
+    /// y vuelve a DPDFNet8 sin pasar por apagar. Es lo que hace la UI al pulsar el otro motor.
+    fn switch_test() -> Result<(), String> {
+        let start_req = |engine: &str| {
+            serde_json::json!({
+                "cmd": "start",
+                "engine": engine,
+                "model": if engine == "dsp" { "dfn3" } else { "dpdfnet8_48khz_hr" },
+                "preset": "podcast"
+            })
+        };
+        let check = |label: &str, expected_engine: &str| -> Result<(), String> {
+            let st = win_engine::handle_request(
+                serde_json::json!({"cmd": "status"}),
+                Duration::from_secs(5),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            let active = st.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            let engine = st.get("engine").and_then(|v| v.as_str()).unwrap_or("");
+            println!("[switch] {label}: active={active} engine={engine}");
+            if !active || engine != expected_engine {
+                return Err(format!("estado inesperado tras {label}: {st}"));
+            }
+            Ok(())
+        };
+
+        let reply = win_engine::handle_request(start_req("dpdf"), Duration::from_secs(75))
+            .map_err(|e| format!("{e:#}"))?;
+        println!("[switch] start dpdf -> ok={:?}", reply.get("ok"));
+        check("inicio dpdf", "dpdf")?;
+
+        let reply = win_engine::handle_request(start_req("dsp"), Duration::from_secs(75))
+            .map_err(|e| format!("{e:#}"))?;
+        println!("[switch] start dsp (en caliente) -> ok={:?} mensaje={:?}", reply.get("ok"), reply.get("message"));
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("no se pudo cambiar a DFN3 en caliente".into());
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        check("tras cambiar a dsp", "dsp")?;
+
+        let reply = win_engine::handle_request(start_req("dpdf"), Duration::from_secs(75))
+            .map_err(|e| format!("{e:#}"))?;
+        println!("[switch] start dpdf (en caliente) -> ok={:?} mensaje={:?}", reply.get("ok"), reply.get("message"));
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("no se pudo volver a DPDFNet8 en caliente".into());
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        check("tras volver a dpdf", "dpdf")?;
+
+        let _ = win_engine::handle_request(
+            serde_json::json!({"cmd": "stop"}),
+            Duration::from_secs(10),
+        );
+        let _ = win_engine::handle_request(
+            serde_json::json!({"cmd": "quit"}),
+            Duration::from_secs(10),
+        );
+        println!("[switch] OK: cambio de motor en caliente sin apagar");
+        Ok(())
+    }
+
+    fn engine_test(source: Option<String>) -> Result<(), String> {
+        let host = cpal::default_host();
+        let inputs = win_engine::list_input_devices();
+        println!("[engine] entradas visibles para la app ({}):", inputs.len());
+        for (id, label) in &inputs {
+            println!("  - {label}  [{id}]");
+        }
+
+        // Captura simultánea en el micro virtual para comprobar que sale audio del motor.
+        let rms_bits = Arc::new(AtomicU32::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let virtual_capture = match find_device(&host, true, &["purrfectmic mic", "purrfectmic"])
+            .and_then(|dev| open_capture(&dev, rms_bits.clone(), total.clone()))
+        {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("[engine] aviso: no se pudo abrir 'PurrfectMic Mic' para medir: {e}");
+                None
+            }
+        };
+
+        let mut req = serde_json::json!({
+            "cmd": "start",
+            "engine": "dpdf",
+            "model": "dpdfnet8_48khz_hr",
+            "preset": "podcast"
+        });
+        if let Some(src) = source.filter(|s| !s.trim().is_empty()) {
+            req["source"] = serde_json::json!(src);
+        }
+        let reply = win_engine::handle_request(req, Duration::from_secs(75))
+            .map_err(|e| format!("{e:#}"))?;
+        println!("[engine] start -> {reply}");
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err("el motor no arrancó (mira el mensaje de la respuesta)".into());
+        }
+
+        let mut best = 0.0f32;
+        for i in 0..10 {
+            std::thread::sleep(Duration::from_millis(700));
+            let st = win_engine::handle_request(
+                serde_json::json!({"cmd": "status"}),
+                Duration::from_secs(5),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            let lin = st.get("level_in").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let lout = st.get("level_out").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rms = f32::from_bits(rms_bits.load(Ordering::Relaxed));
+            if rms > best {
+                best = rms;
+            }
+            println!("[engine] t={}  level_in={lin:.5}  level_out={lout:.5}  rms_virtual_mic={rms:.5}", i + 1);
+        }
+
+        let st = win_engine::handle_request(
+            serde_json::json!({"cmd": "stop"}),
+            Duration::from_secs(10),
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        println!("[engine] stop -> {st}");
+        let q = win_engine::handle_request(
+            serde_json::json!({"cmd": "quit"}),
+            Duration::from_secs(10),
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        println!("[engine] quit -> {q}");
+        drop(virtual_capture);
+
+        println!(
+            "[engine] OK: motor arrancado y parado; muestras en 'PurrfectMic Mic'={} RMS máximo={best:.5}",
+            total.load(Ordering::Relaxed)
+        );
+        Ok(())
+    }
+}

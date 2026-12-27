@@ -1,0 +1,45 @@
+[package]
+name = "openkrisp"
+version = "0.4.0"
+edition = "2021"
+description = "Audio para microfonos simples: OpenKrisp"
+
+[lib]
+name = "openkrisp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openkrisp-dsp"
+path = "src/bin/openkrisp-dsp.rs"
+
+[[bin]]
+name = "openkrisp"
+path = "src/bin/openkrisp.rs"
+
+[[bin]]
+name = "openkrisp-ui"
+path = "src/bin/openkrisp-ui.rs"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+deep-filter-rt = "0.2"
+hound = "3.5"
+libc = "0.2"
+libloading = "0.8"
+ndarray = "0.17"
+nnnoiseless = "0.5"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+realfft = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "backend-winit-wayland", "backend-winit-x11", "renderer-femtovg", "renderer-software", "system-tray", "compat-1-2"] }
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
+
+[profile.release]
+opt-level = 3

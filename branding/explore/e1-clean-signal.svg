@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Clean signal</title>
+  <path fill="none" stroke="#000000" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" d="M 32 128 C 42 60 56 60 66 128 S 88 196 98 128 S 116 78 126 128 S 142 164 152 128 S 166 112 178 128 H 224"/>
+</svg>

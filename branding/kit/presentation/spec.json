@@ -1,0 +1,62 @@
+{
+  "brand": "PurrfectMic",
+  "tagline": "Voz clara, corazón en calma.",
+  "deck_title": "Identidad final · Purr P",
+  "designer": "PurrfectMic",
+  "date": "2026-12-26",
+  "brief": "PurrfectMic es un micrófono virtual y mejorador de voz en tiempo real para escritorio: limpia el ruido, realza la voz y la entrega como un micrófono más del sistema. Lo usan creadores, gamers y gente en llamadas que quiere sonar profesional sin montar un estudio. Debe sentirse limpio, cercano, técnico y con un toque felino.",
+  "adjectives": [
+    "limpio",
+    "cercano",
+    "técnico",
+    "felino",
+    "sereno"
+  ],
+  "criteria": "Éxito: distinto de los logos de audio genéricos (ondas, micrófonos, ecualizadores), reconocible a 16 px, funciona en un color y se siente a la vez técnico y cálido.",
+  "industry": "software",
+  "mockups": [
+    "readme",
+    "terminal",
+    "app-icon",
+    "website",
+    "social",
+    "favicon-tab"
+  ],
+  "nav": [
+    "Función",
+    "Voces",
+    "Descarga"
+  ],
+  "brand_color": "#5CE6C8",
+  "tile_color": "#101417",
+  "greyscale": false,
+  "final": true,
+  "concepts": [
+    {
+      "name": "Purr P",
+      "symbol": "../svg/purrfectmic-symbol-black.svg",
+      "avatar": "../svg/purrfectmic-symbol-black.svg",
+      "lockup": "../svg/purrfectmic-horizontal-color-light.svg",
+      "stacked": "../svg/purrfectmic-stacked-color-light.svg",
+      "symbol_on_tile": "../svg/purrfectmic-symbol-mono-5ce6c8.svg",
+      "symbol_on_dark": "../svg/purrfectmic-symbol-mono-5ce6c8.svg",
+      "lockup_on_dark": "../svg/purrfectmic-horizontal-color-dark.svg",
+      "stacked_on_dark": "../svg/purrfectmic-stacked-color-dark.svg",
+      "idea": "La P de PurrfectMic con una onda de voz simétrica dentro del bowl: el ronroneo convertido en pulso.",
+      "rationale": [
+        "La P y el micrófono se leen en un solo trazo; la onda interior es la mejora de voz.",
+        "Funciona a 16 px con un corte pequeño de trazos más firmes y más presencia.",
+        "Un color por uso: menta #5CE6C8 sobre oscuro o tinta #101417 sobre claro.",
+        "El hueco inferior dibuja un corazón redondeado: lado cálido y felino sin clichés de gato ni huella.",
+        "Geometría exacta: bowl circular, asta tangente y unión redonda en el valle."
+      ]
+    }
+  ],
+  "recommendation": "Purr P queda aprobada como marca final. El kit incluye símbolo y corte pequeño, wordmark de Space Grotesk Bold trazado a curvas, lockups horizontal y apilado, versiones de color y un color, iconos web/app y guía de uso.",
+  "next_steps": [
+    "Usar los masters de masters/ como fuente de verdad; no reescribir el wordmark con la fuente.",
+    "Aplicar el icono menta sobre #101417 en app, favicon y redes.",
+    "Sustituir los iconos de la app y del instalador cuando se empaquete la versión Windows.",
+    "Hacer una búsqueda de marca registrada antes del uso comercial."
+  ]
+}

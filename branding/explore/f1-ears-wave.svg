@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Ears over purr wave</title>
+  <g fill="#000000">
+    <path d="M 40 120 L 52 42 Q 55 26 70 35 L 100 56 H 156 L 186 35 Q 201 26 204 42 L 216 120 Q 202 108 188 110 L 172 76 L 128 104 L 84 76 L 68 110 Q 54 108 40 120 Z"/>
+    <rect x="44" y="150" width="168" height="24" rx="12"/>
+    <rect x="66" y="192" width="124" height="24" rx="12"/>
+  </g>
+</svg>

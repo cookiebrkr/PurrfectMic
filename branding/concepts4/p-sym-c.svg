@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">PurrfectMic — P con onda simetrica c</title>
+  <g fill="none" stroke="#000000" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke-width="28" d="M 60 218 V 104 A 68 68 0 0 1 196 104 A 68 68 0 0 1 60 104"/>
+    <path stroke-width="24" d="M 70 108 C 84 108 86 90 100 84 C 113 78 123 88 128 106 C 133 88 143 78 156 84 C 170 90 172 108 186 108"/>
+  </g>
+</svg>

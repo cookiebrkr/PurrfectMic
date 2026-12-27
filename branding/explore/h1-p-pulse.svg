@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Pulse P monoline</title>
+  <path fill="none" stroke="#000000" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" d="M 64 216 V 96 L 82 96 L 98 64 L 118 128 L 136 84 L 152 100 C 188 100 208 122 208 148 C 208 178 184 198 148 198 H 64"/>
+</svg>

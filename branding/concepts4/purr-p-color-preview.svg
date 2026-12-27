@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 460" width="1000" height="460" role="img" aria-labelledby="title">
+  <title id="title">Purr P — vista de color</title>
+  <rect width="1000" height="460" rx="36" fill="#101417"/>
+  <rect x="60" y="70" width="320" height="320" rx="78" fill="#161d23"/>
+  <rect x="61" y="71" width="318" height="318" rx="77" fill="none" stroke="#26313a" stroke-width="2"/>
+  <g transform="translate(72.8 84) scale(1.15)" fill="none" stroke="#5ce6c8" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke-width="26" d="M 60 218 V 104 A 68 68 0 0 1 196 104 A 68 68 0 0 1 60 104"/>
+    <path stroke-width="22" d="M 68 124 C 82 124 84 104 98 98 C 112 92 122 100 128 118 C 134 100 144 92 158 98 C 172 104 174 124 188 124"/>
+  </g>
+  <text x="430" y="220" font-family="'Space Grotesk', 'IBM Plex Sans', sans-serif" font-size="94" font-weight="700" letter-spacing="-3" fill="#f1f4f4">PurrfectMic</text>
+  <text x="434" y="276" font-family="'IBM Plex Sans', sans-serif" font-size="25" font-weight="400" fill="#9aa3a9">Voz clara, corazon en calma.</text>
+  <g transform="translate(432 316)">
+    <rect width="112" height="34" rx="17" fill="#1b2c2b" stroke="#2d6259" stroke-width="1.5"/>
+    <text x="56" y="22" text-anchor="middle" font-family="'IBM Plex Sans', sans-serif" font-size="14" font-weight="600" fill="#5ce6c8">#5CE6C8</text>
+    <rect x="126" width="112" height="34" rx="17" fill="#11171b" stroke="#28323a" stroke-width="1.5"/>
+    <text x="182" y="22" text-anchor="middle" font-family="'IBM Plex Sans', sans-serif" font-size="14" font-weight="600" fill="#cfd5d8">#101417</text>
+  </g>
+</svg>

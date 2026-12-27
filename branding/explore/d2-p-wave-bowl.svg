@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">P wave bowl</title>
+  <path fill="none" stroke="#000000" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" d="M 68 216 V 64 Q 68 48 84 48 H 118 C 164 48 196 76 196 110 C 196 144 164 172 118 172 H 104"/>
+  <circle cx="118" cy="110" r="18" fill="#000000"/>
+</svg>

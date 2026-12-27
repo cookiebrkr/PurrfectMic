@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 256" width="960" height="256" role="img" aria-labelledby="title">
+  <title id="title">PurrfectMic — CatMic lockup (wordmark placeholder)</title>
+  <g transform="translate(18 24) scale(0.86)">
+    <path fill="none" stroke="#000000" stroke-width="30" stroke-linejoin="round" d="M 46 180 V 102 Q 46 88 58 80 L 94 54 Q 104 47 112 57 L 128 76 L 144 57 Q 152 47 162 54 L 198 80 Q 210 88 210 102 V 180 Q 210 210 180 210 H 76 Q 46 210 46 180 Z"/>
+    <rect x="117" y="106" width="22" height="54" rx="11" fill="#000000"/>
+  </g>
+  <text x="248" y="164" font-family="'IBM Plex Sans', sans-serif" font-size="108" font-weight="700" letter-spacing="-2" fill="#000000">PurrfectMic</text>
+</svg>

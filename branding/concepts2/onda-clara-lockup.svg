@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 256" width="960" height="256" role="img" aria-labelledby="title">
+  <title id="title">PurrfectMic — Onda Clara lockup (wordmark placeholder)</title>
+  <g transform="translate(24 28) scale(0.82)">
+    <path fill="none" stroke="#000000" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" d="M 32 128 C 42 60 56 60 66 128 S 88 196 98 128 S 116 78 126 128 S 142 164 152 128 S 166 112 178 128 H 224"/>
+  </g>
+  <text x="242" y="164" font-family="'IBM Plex Sans', sans-serif" font-size="108" font-weight="700" letter-spacing="-2" fill="#000000">PurrfectMic</text>
+</svg>

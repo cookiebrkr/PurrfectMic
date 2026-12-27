@@ -1,0 +1,70 @@
+PurrfectMic para Windows
+========================
+
+PurrfectMic mejora tu voz en tiempo real (DPDFNet8 48 kHz o DFN3) y la entrega como
+microfono virtual. Esta version nativa esta escrita en Rust + Slint: no necesita Python.
+
+El microfono virtual usa VB-CABLE (VB-Audio Virtual Cable), un driver de audio virtual
+firmado por Microsoft. El instalador de PurrfectMic instala VB-CABLE en modo silencioso y
+renombra sus dos endpoints para que aparezcan con el nombre de la app:
+
+    Salida  ->  "PurrfectMic (VB-Audio Virtual Cable)"
+    Entrada ->  "PurrfectMic Mic (VB-Audio Virtual Cable)"
+
+El driver sigue siendo VB-CABLE; el renombrado es cosmetico (una propiedad de los
+dispositivos de audio en el registro de Windows).
+
+VB-CABLE es donationware de VB-Audio: origen www.vb-cable.com - se agradecen las
+donaciones en https://vb-audio.com/Cable/ . Se incluye su paquete oficial sin modificar.
+
+INSTALACION
+-----------
+1. Ejecuta PurrfectMicSetup.exe (requiere permisos de administrador para instalar VB-CABLE
+   y copiar la app a Archivos de programa).
+2. El instalador instala VB-CABLE, renombra los endpoints a PurrfectMic / PurrfectMic Mic
+   y conserva tu salida y microfono predeterminados. Si los dispositivos no aparecen
+   todavia, reinicia Windows. Si VB-CABLE se reinstala o actualiza mas adelante, vuelve a
+   ejecutar como administrador:
+       "C:\Program Files\PurrfectMic\vbcable\rename-endpoints.ps1"
+3. Abre PurrfectMic desde el menu Inicio o el acceso directo del Escritorio.
+
+USO
+---
+- En PurrfectMic elige tu microfono real (o deja el predeterminado; la app nunca usa el
+  microfono virtual como micro de captura).
+- Pulsa el boton de encendido (abajo a la izquierda). La voz procesada se envia a
+  "PurrfectMic (VB-Audio Virtual Cable)".
+- En Discord, Zoom, Meet, OBS, etc. elige como microfono:
+      "PurrfectMic Mic (VB-Audio Virtual Cable)"
+- El motor por defecto es DPDFNet8 48 kHz (~40 ms). DFN3 es un modo liviano alternativo.
+  Puedes cambiar de motor (DPDFNet8 / DFN3) o de microfono con el microfono encendido: la
+  app reinicia el motor en caliente sin apagarlo (el audio se corta un momento mientras se
+  carga el motor nuevo).
+- "Escucharse": si lo activas, escuchas por tu salida de audio real lo que se envia al
+  microfono virtual (procesado con el micro encendido; micro directo si esta apagado).
+  Usa auriculares para evitar acople. Desactivado por defecto; se puede activar/apagar en
+  vivo.
+- La pestana "Mejoras de voz" permite ajustar ganancia (-12 a +50 dB, para microfonos muy
+  bajos), EQ (cuerpo, claridad, aire), compresion y limitador; los cambios se aplican en vivo
+  mientras el microfono esta encendido.
+  (La pestana "Filtro de voz" no se incluye en esta version de produccion.)
+- Actualizador: en el pie de la ventana se muestra la version y "Buscar actualizacion"
+  (tambien se comprueba sola al arrancar). Si hay una version nueva, el boton cambia a
+  "Actualizar a vX.Y.Z": descarga el instalador (verificando su SHA-256), lo ejecuta en
+  silencio y vuelve a abrir PurrfectMic. El origen por defecto es la ultima release de
+  GitHub del proyecto; se puede cambiar con "update_url" en %APPDATA%\PurrfectMic\ui.json
+  o con la variable de entorno PURRFECTMIC_UPDATE_URL.
+- Configuracion: %APPDATA%\PurrfectMic\ui.json
+
+NOTAS
+-----
+- El .exe y el instalador no estan firmados: SmartScreen puede avisar; elige
+  "Mas informacion" -> "Ejecutar de todas formas".
+- No hace falta desactivar Secure Boot ni activar el modo de pruebas: VB-CABLE esta
+  firmado por Microsoft.
+- La desinstalacion quita PurrfectMic y restaura los nombres originales de VB-CABLE
+  ("CABLE Input" / "CABLE Output"); VB-CABLE se deja instalado (se puede quitar desde
+  Agregar o quitar programas -> VB-Audio Virtual Cable).
+- La interfaz usa las fuentes IBM Plex Sans y Space Grotesk incrustadas (SIL OFL 1.1).
+- El formato de VB-CABLE lo gestiona el motor de audio de Windows (compartido, 48 kHz);
+  la app envia 48 kHz mono replicado a estereo.

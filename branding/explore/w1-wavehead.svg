@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Wave head negative pulse</title>
+  <path fill="#000000" fill-rule="evenodd" d="M 128 220 C 68 220 30 184 30 128 V 104 L 46 34 Q 50 20 64 28 L 112 56 Q 128 52 144 56 L 192 28 Q 206 20 210 34 L 226 104 V 128 C 226 184 188 220 128 220 Z M 76 142 L 100 142 L 116 104 Q 120 94 126 104 L 138 130 L 148 114 Q 154 104 160 116 L 172 142 L 184 142" fill-stroke="#ffffff"/>
+</svg>

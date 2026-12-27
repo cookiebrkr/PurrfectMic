@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Alias legado: ahora el lanzador canonico es scripts/purrfectmic-ui.
+set -euo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+exec "$(dirname "$SELF")/purrfectmic-ui" "$@"

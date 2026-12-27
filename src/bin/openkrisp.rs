@@ -1,0 +1,1618 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+
+use openkrisp::denoise::{self, Denoiser, FRAME};
+use openkrisp::enhance::{Preset, VoiceChain};
+use openkrisp::fx::{Enhancement, FxConfig};
+
+const SINK_NAME: &str = "purrfectmic_sink";
+const MIC_NAME: &str = "purrfectmic_mic";
+const MIC_DESC: &str = "PurrfectMic Mic";
+const SINK_DESC: &str = "PurrfectMic";
+const DEFAULT_MODEL: &str = "dfn3";
+const DEFAULT_ENGINE: &str = "dpdf";
+const DEFAULT_DPDF_MODEL: &str = "dpdfnet8_48khz_hr";
+const DEFAULT_LATENCY: &str = "10ms";
+
+#[derive(Parser)]
+#[command(name = "openkrisp", version, about = "Microfono virtual con IA para Linux")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Enciende el microfono virtual OpenKrisp Mic
+    On {
+        /// Motor: dpdf (DPDFNet8 48 kHz, ~40 ms) o dsp (DFN3)
+        #[arg(long, default_value = DEFAULT_ENGINE)]
+        engine: String,
+        #[arg(long, default_value = DEFAULT_MODEL)]
+        model: String,
+        /// Cadena de voz: podcast (denoise + aire + EQ + master) o none (solo denoise)
+        #[arg(long, default_value = "podcast")]
+        preset: String,
+        /// Nombre o id del microfono real (por defecto, el microfono del sistema)
+        #[arg(long)]
+        source: Option<String>,
+        /// No cambiar el microfono por defecto del sistema
+        #[arg(long)]
+        no_default: bool,
+        /// WAV(s) de la voz a detectar (huella de voz) para el filtro de hablante
+        #[arg(long = "voice")]
+        voice: Vec<String>,
+        /// Que hacer con la voz matriculada: exclude (silenciarla) u only (dejar solo esa)
+        #[arg(long, default_value = "exclude")]
+        voice_mode: String,
+        /// Umbral de similitud de voz (0-1); por defecto se calibra con la matricula
+        #[arg(long)]
+        voice_threshold: Option<f32>,
+    },
+    /// Apaga el microfono virtual
+    Off,
+    /// Muestra el estado
+    Status,
+    /// Apaga todo y cierra el daemon
+    Quit,
+    /// Ejecuta el daemon en primer plano (lo usan los comandos on/off/status)
+    Daemon,
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn socket_path() -> PathBuf {
+    runtime_dir().join("openkrisp.sock")
+}
+
+fn state_dir() -> PathBuf {
+    match std::env::var_os("XDG_STATE_HOME") {
+        Some(v) => PathBuf::from(v),
+        None => PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local")
+            .join("state"),
+    }
+    .join("openkrisp")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "lowercase")]
+enum Request {
+    Start {
+        engine: Option<String>,
+        model: Option<String>,
+        preset: Option<String>,
+        source: Option<String>,
+        set_default: Option<bool>,
+        voice: Option<Vec<String>>,
+        voice_mode: Option<String>,
+        voice_threshold: Option<f32>,
+        fx: Option<FxConfig>,
+        monitor: Option<bool>,
+    },
+    #[serde(rename = "set_fx")]
+    SetFx {
+        fx: FxConfig,
+    },
+    #[serde(rename = "set_monitor")]
+    SetMonitor {
+        enabled: bool,
+        source: Option<String>,
+    },
+    Stop,
+    Status,
+    Quit,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Reply {
+    ok: bool,
+    active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_in: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_out: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fx: Option<FxConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    monitor: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl Reply {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: Some(message.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Niveles RMS (0..1) compartidos entre los hilos de audio y el daemon.
+#[derive(Default)]
+struct Levels {
+    rms_in: AtomicU32,
+    rms_out: AtomicU32,
+}
+
+impl Levels {
+    fn set(atom: &AtomicU32, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        atom.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+    fn get(atom: &AtomicU32) -> f32 {
+        f32::from_bits(atom.load(Ordering::Relaxed))
+    }
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = samples.iter().map(|&x| x * x).sum();
+        (sum / samples.len() as f32).sqrt()
+    }
+    fn get_in(&self) -> f32 {
+        Self::get(&self.rms_in)
+    }
+    fn get_out(&self) -> f32 {
+        Self::get(&self.rms_out)
+    }
+}
+
+struct Pipeline {
+    capture: Child,
+    playback: Child,
+    monitor: Option<Child>,
+    monitor_in: Arc<Mutex<Option<WavWriter>>>,
+    workers: Vec<Child>,
+    pumps: Vec<JoinHandle<()>>,
+    levels: Arc<Levels>,
+}
+
+struct RawMonitor {
+    process: Child,
+}
+
+#[derive(Default)]
+struct Engine {
+    pipeline: Option<Pipeline>,
+    engine: String,
+    model: String,
+    preset: String,
+    source: Option<String>,
+    started_at: Option<Instant>,
+    loopback: Option<Child>,
+    prev_default_source: Option<u32>,
+    voice_mode: String,
+    voice_count: usize,
+    fx: FxConfig,
+    fx_shared: Option<Arc<Mutex<Enhancement>>>,
+    monitor: bool,
+    monitor_source: Option<String>,
+    raw_monitor: Option<RawMonitor>,
+}
+
+fn configure_child(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+}
+
+fn spawn_loopback() -> Result<Child> {
+    let capture_props = format!(
+        "media.class=Audio/Sink node.name={SINK_NAME} node.description=\"{SINK_DESC}\" audio.channels=1 audio.position=MONO"
+    );
+    let playback_props = format!(
+        "media.class=Audio/Source node.name={MIC_NAME} node.description=\"{MIC_DESC}\" audio.channels=1 audio.position=MONO"
+    );
+    let mut cmd = Command::new("pw-loopback");
+    cmd.args([
+        "-n",
+        "openkrisp",
+        "--channels",
+        "1",
+        "-m",
+        "MONO",
+        "--capture-props",
+        &capture_props,
+        "--playback-props",
+        &playback_props,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    configure_child(&mut cmd);
+    cmd.spawn().context("no se pudo ejecutar pw-loopback")
+}
+
+fn pump_audio(
+    mut input: impl Read,
+    mut output: impl Write,
+    monitor_in: Arc<Mutex<Option<WavWriter>>>,
+    denoiser: &mut dyn Denoiser,
+    levels: Arc<Levels>,
+    fx_shared: Arc<Mutex<Enhancement>>,
+) -> Result<()> {
+    let mut raw = [0u8; FRAME * 4];
+    let mut inp = [0f32; FRAME];
+    let mut out = [0f32; FRAME];
+    let mut bytes = [0u8; FRAME * 4];
+    loop {
+        let mut filled = 0;
+        while filled < raw.len() {
+            match input.read(&mut raw[filled..]) {
+                Ok(0) => return Ok(()),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for i in 0..FRAME {
+            inp[i] = f32::from_le_bytes([
+                raw[4 * i],
+                raw[4 * i + 1],
+                raw[4 * i + 2],
+                raw[4 * i + 3],
+            ]);
+        }
+        Levels::set(&levels.rms_in, Levels::rms(&inp));
+        denoiser.process(&inp, &mut out)?;
+        if let Ok(mut fx) = fx_shared.lock() {
+            fx.apply(&mut out);
+        }
+        Levels::set(&levels.rms_out, Levels::rms(&out));
+        for i in 0..FRAME {
+            bytes[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
+        }
+        output.write_all(&bytes)?;
+        write_monitor(&monitor_in, &bytes);
+    }
+}
+
+fn project_root() -> PathBuf {
+    std::env::var_os("OPENKRISP_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn sibling_binary(root: &PathBuf, name: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let p = exe.with_file_name(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let p = root.join("target").join("release").join(name);
+    p.is_file().then_some(p)
+}
+
+fn ort_lib_path(root: &PathBuf) -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("OPENKRISP_ORT_LIB").map(PathBuf::from) {
+        if env_path.is_file() {
+            return Some(env_path);
+        }
+    }
+    let p = root
+        .join("runtime")
+        .join("linux-x86_64")
+        .join("libonnxruntime.so.1.32.0");
+    p.is_file().then_some(p)
+}
+
+fn speaker_runtime_paths(root: &PathBuf) -> Option<(PathBuf, PathBuf)> {
+    let lib = root
+        .join("runtime")
+        .join("linux-x86_64")
+        .join("libsherpa-onnx-c-api.so");
+    if !lib.is_file() {
+        return None;
+    }
+    let model = [
+        root.join("models").join("speaker").join("3dspeaker_eres2net_base.onnx"),
+        root.join("windows").join("models").join("3dspeaker_eres2net_base.onnx"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
+    Some((lib, model))
+}
+
+/// Worker DPDFNet en Rust puro (src/bin/openkrisp-dpdf-worker.rs) + ONNX Runtime del runtime.
+fn worker_command(engine: &str, model: &str) -> Result<Command> {
+    if engine != "dpdf" {
+        bail!("no hay worker para el motor {engine}");
+    }
+    let root = project_root();
+    let dpdf_model = if model.starts_with("dpdfnet") {
+        model
+    } else {
+        DEFAULT_DPDF_MODEL
+    };
+    let worker = sibling_binary(&root, "openkrisp-dpdf-worker")
+        .ok_or_else(|| anyhow!("falta openkrisp-dpdf-worker; compila el proyecto Rust"))?;
+    let model_path = root
+        .join("windows")
+        .join("models")
+        .join(format!("{dpdf_model}.onnx"));
+    if !model_path.is_file() {
+        bail!("no existe el modelo DPDFNet: {}", model_path.display());
+    }
+    let ort_lib = ort_lib_path(&root)
+        .ok_or_else(|| anyhow!("no existe ONNX Runtime (runtime/linux-x86_64/libonnxruntime.so.1.32.0)"))?;
+    let mut cmd = Command::new(worker);
+    cmd.arg("--model")
+        .arg(model_path)
+        .arg("--ort-lib")
+        .arg(ort_lib)
+        .arg("--threads")
+        .arg("2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child(&mut cmd);
+    Ok(cmd)
+}
+
+/// Filtro de hablante en Rust (openkrisp-spk-worker + sherpa-onnx C API + runtime propio).
+fn gate_command(
+    voice: &[String],
+    mode: &str,
+    threshold: Option<f32>,
+    enhance_enroll: bool,
+) -> Result<Command> {
+    let root = project_root();
+    let worker = sibling_binary(&root, "openkrisp-spk-worker")
+        .ok_or_else(|| anyhow!("falta openkrisp-spk-worker; compila el proyecto Rust"))?;
+    let (lib, model) = speaker_runtime_paths(&root).ok_or_else(|| {
+        anyhow!(
+            "faltan runtime de sherpa-onnx (runtime/linux-x86_64/libsherpa-onnx-c-api.so) o el modelo de voz"
+        )
+    })?;
+    let mut cmd = Command::new(worker);
+    cmd.arg("--model")
+        .arg(model)
+        .arg("--lib")
+        .arg(lib)
+        .arg("--mode")
+        .arg(mode)
+        .arg("--enroll");
+    for v in voice {
+        let path = PathBuf::from(v);
+        if !path.exists() {
+            bail!("no existe el WAV de voz: {v}");
+        }
+        cmd.arg(path);
+    }
+    if let Some(t) = threshold {
+        cmd.arg("--threshold").arg(format!("{t}"));
+    }
+    if !enhance_enroll {
+        cmd.arg("--no-enhance");
+    } else {
+        let enh_model = root
+            .join("windows")
+            .join("models")
+            .join(format!("{DEFAULT_DPDF_MODEL}.onnx"));
+        if enh_model.is_file() {
+            cmd.arg("--enhance-model").arg(enh_model);
+        }
+        if let Some(ort) = ort_lib_path(&root) {
+            cmd.arg("--ort-lib").arg(ort);
+        }
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child(&mut cmd);
+    Ok(cmd)
+}
+
+fn spawn_capture(source: &Option<String>) -> Result<Child> {
+    let mut cap_cmd = Command::new("pw-cat");
+    let mut cap_args: Vec<String> = [
+        "-r",
+        "-a",
+        "--rate",
+        "48000",
+        "--channels",
+        "1",
+        "--format",
+        "f32",
+        "--latency",
+        DEFAULT_LATENCY,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(src) = source {
+        cap_args.push("--target".to_string());
+        cap_args.push(src.clone());
+    }
+    cap_args.push("-".to_string());
+    cap_cmd.args(&cap_args);
+    cap_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_child(&mut cap_cmd);
+    cap_cmd.spawn().context("no se pudo iniciar la captura")
+}
+
+/// Cabecera WAV IEEE float 48 kHz mono con tamano de streaming "infinito".
+/// pw-cat -p en modo raw (-a) por stdin rellena con ceros los bloques que le
+/// llegan incompletos (1 de cada 4 bloques => glitches cada 21 ms, sonido
+/// robotico). Leyendo un WAV por stdin, libsndfile bloquea hasta completar el
+/// bloque y no inserta silencios.
+fn write_wav_stream_header(out: &mut impl Write) -> std::io::Result<()> {
+    const STREAM: u32 = 0x7000_0000;
+    const RIFF: u32 = 50 + STREAM;
+    let mut h = Vec::with_capacity(58);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&RIFF.to_le_bytes());
+    h.extend_from_slice(b"WAVE");
+    h.extend_from_slice(b"fmt ");
+    h.extend_from_slice(&18u32.to_le_bytes());
+    h.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    h.extend_from_slice(&1u16.to_le_bytes()); // mono
+    h.extend_from_slice(&48_000u32.to_le_bytes());
+    h.extend_from_slice(&192_000u32.to_le_bytes());
+    h.extend_from_slice(&4u16.to_le_bytes());
+    h.extend_from_slice(&32u16.to_le_bytes());
+    h.extend_from_slice(&0u16.to_le_bytes()); // cbSize
+    h.extend_from_slice(b"fact");
+    h.extend_from_slice(&4u32.to_le_bytes());
+    h.extend_from_slice(&0x1C00_0000u32.to_le_bytes());
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&STREAM.to_le_bytes());
+    out.write_all(&h)
+}
+
+/// Escritor con colchon inicial (~43 ms = 2 cuantos de PipeWire a 48 kHz mono f32).
+/// pw-cat -p lee stdin en bloques de 1024 frames y rellena con ceros si el pipe
+/// tiene menos bytes en ese instante (glitches cada 21 ms). Acumular este colchon
+/// antes de empezar a escribir mantiene el pipe siempre por delante del lector.
+const WAV_PREFILL_BYTES: usize = 8192;
+
+struct WavWriter {
+    inner: ChildStdin,
+    pending: Vec<u8>,
+    primed: bool,
+}
+
+impl WavWriter {
+    fn new(mut inner: ChildStdin) -> Result<Self> {
+        write_wav_stream_header(&mut inner).context("no se pudo iniciar el flujo WAV")?;
+        Ok(Self {
+            inner,
+            pending: Vec::with_capacity(WAV_PREFILL_BYTES),
+            primed: false,
+        })
+    }
+}
+
+impl Write for WavWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.primed {
+            return self.inner.write(buf);
+        }
+        let need = WAV_PREFILL_BYTES - self.pending.len();
+        let take = need.min(buf.len());
+        self.pending.extend_from_slice(&buf[..take]);
+        if self.pending.len() >= WAV_PREFILL_BYTES {
+            let p = std::mem::take(&mut self.pending);
+            self.inner.write_all(&p)?;
+            self.primed = true;
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            self.inner.write_all(&self.pending)?;
+            self.pending.clear();
+        }
+        self.inner.flush()
+    }
+}
+
+fn take_wav_stdin(child: &mut Child) -> Result<WavWriter> {
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("sin tuberia de entrada de audio"))?;
+    WavWriter::new(stdin)
+}
+
+fn spawn_playback() -> Result<Child> {
+    let mut play_cmd = Command::new("pw-cat");
+    play_cmd
+        .args(["-p", "--latency", DEFAULT_LATENCY, "--target", SINK_NAME, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_child(&mut play_cmd);
+    play_cmd.spawn().context("no se pudo iniciar la reproduccion")
+}
+
+/// Reproduccion al altavoz/auriculares por defecto (monitoreo "Escucharse").
+fn spawn_monitor_playback() -> Result<Child> {
+    let mut play_cmd = Command::new("pw-cat");
+    play_cmd
+        .args(["-p", "--latency", DEFAULT_LATENCY, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_child(&mut play_cmd);
+    play_cmd
+        .spawn()
+        .context("no se pudo iniciar el monitoreo (pw-cat)")
+}
+
+fn write_monitor(monitor_in: &Arc<Mutex<Option<WavWriter>>>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = monitor_in.lock() {
+        let failed = match guard.as_mut() {
+            Some(writer) => writer.write_all(bytes).is_err(),
+            None => false,
+        };
+        if failed {
+            guard.take();
+        }
+    }
+}
+
+fn spawn_pipeline_dsp(
+    denoiser: Box<dyn Denoiser>,
+    source: Option<String>,
+    fx_shared: Arc<Mutex<Enhancement>>,
+    monitor_on: bool,
+) -> Result<Pipeline> {
+    let mut capture = spawn_capture(&source)?;
+    let input = capture
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("sin tuberia de salida en la captura"))?;
+    let mut playback = spawn_playback()?;
+    let output = take_wav_stdin(&mut playback)?;
+
+    let monitor_in = Arc::new(Mutex::new(None));
+    let monitor = if monitor_on {
+        match spawn_monitor_playback() {
+            Ok(mut child) => match take_wav_stdin(&mut child) {
+                Ok(stdin) => {
+                    *monitor_in.lock().unwrap() = Some(stdin);
+                    Some(child)
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            },
+            Err(e) => {
+                let _ = capture.kill();
+                let _ = capture.wait();
+                let _ = playback.kill();
+                let _ = playback.wait();
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    let levels = Arc::new(Levels::default());
+    let levels_pump = levels.clone();
+    let monitor_pump = monitor_in.clone();
+    let mut denoiser = denoiser;
+    let pump = thread::spawn(move || {
+        if let Err(e) = pump_audio(
+            input,
+            output,
+            monitor_pump,
+            denoiser.as_mut(),
+            levels_pump,
+            fx_shared,
+        ) {
+            eprintln!("[openkrisp] el pipeline termino: {e:#}");
+        }
+    });
+
+    Ok(Pipeline {
+        capture,
+        playback,
+        monitor,
+        monitor_in,
+        workers: Vec::new(),
+        pumps: vec![pump],
+        levels,
+    })
+}
+
+fn copy_pump_metered(
+    mut input: impl Read,
+    mut output: impl Write,
+    meter: Option<(Arc<Levels>, bool)>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    eprintln!("[openkrisp] copia de audio terminada: {e}");
+                }
+                break;
+            }
+        };
+        if let Some((lv, is_in)) = &meter {
+            let mut sum = 0f32;
+            let mut cnt = 0usize;
+            for c in buf[..n].chunks_exact(4) {
+                let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if x.is_finite() {
+                    sum += x * x;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let rms = (sum / cnt as f32).sqrt();
+                let atom = if *is_in { &lv.rms_in } else { &lv.rms_out };
+                let prev = Levels::get(atom);
+                Levels::set(atom, 0.55 * prev + 0.45 * rms);
+            }
+        }
+        if let Err(e) = output.write_all(&buf[..n]) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                eprintln!("[openkrisp] escritura de audio terminada: {e}");
+            }
+            break;
+        }
+    }
+}
+
+/// Etapa final en el propio daemon: aplica las mejoras de voz en tiempo real y escribe al
+/// microfono virtual. El estado compartido permite cambiar la configuracion en vivo.
+fn spawn_fx_pump(
+    mut input: impl Read + Send + 'static,
+    mut output: impl Write + Send + 'static,
+    monitor_in: Arc<Mutex<Option<WavWriter>>>,
+    fx_shared: Arc<Mutex<Enhancement>>,
+    levels: Arc<Levels>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut raw = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::with_capacity(8192);
+        loop {
+            let n = match input.read(&mut raw) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        eprintln!("[openkrisp] lectura de audio terminada: {e}");
+                    }
+                    break;
+                }
+            };
+            pending.extend_from_slice(&raw[..n]);
+            let count = pending.len() / 4;
+            if count == 0 {
+                continue;
+            }
+            let used = count * 4;
+            let mut samples: Vec<f32> = Vec::with_capacity(count);
+            for c in pending[..used].chunks_exact(4) {
+                let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                samples.push(if x.is_finite() { x } else { 0.0 });
+            }
+            if let Ok(mut fx) = fx_shared.lock() {
+                fx.apply(&mut samples);
+            }
+            let rms = Levels::rms(&samples);
+            let prev = Levels::get(&levels.rms_out);
+            Levels::set(&levels.rms_out, 0.55 * prev + 0.45 * rms);
+            let mut out = Vec::with_capacity(used);
+            for s in &samples {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            pending.drain(..used);
+            if let Err(e) = output.write_all(&out) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    eprintln!("[openkrisp] escritura de audio terminada: {e}");
+                }
+                break;
+            }
+            write_monitor(&monitor_in, &out);
+        }
+        if let Ok(mut guard) = monitor_in.lock() {
+            guard.take();
+        }
+    })
+}
+
+fn kill_workers(workers: &mut Vec<Child>) {
+    for w in workers.iter_mut() {
+        let _ = w.kill();
+    }
+    for w in workers.iter_mut() {
+        let _ = w.wait();
+    }
+}
+
+/// Arranca uno o mas workers en cadena (p. ej. DPDFNet -> filtro de voz) y los conecta
+/// entre la captura y la reproduccion. Todos deben avisar READY por stderr.
+fn spawn_pipeline_worker(
+    worker_cmds: Vec<Command>,
+    source: Option<String>,
+    fx_shared: Arc<Mutex<Enhancement>>,
+    monitor_on: bool,
+) -> Result<Pipeline> {
+    if worker_cmds.is_empty() {
+        bail!("no hay workers de audio que iniciar");
+    }
+    let n = worker_cmds.len();
+    let mut workers: Vec<Child> = Vec::with_capacity(n);
+    let (tx, rx) = mpsc::channel::<(usize, String)>();
+
+    for (idx, mut cmd) in worker_cmds.into_iter().enumerate() {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                kill_workers(&mut workers);
+                return Err(e).context("no se pudo iniciar un worker de audio");
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                kill_workers(&mut workers);
+                bail!("un worker de audio no tiene stderr");
+            }
+        };
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                let _ = tx.send((idx, line));
+            }
+        });
+        workers.push(child);
+    }
+    drop(tx);
+
+    let mut ready = vec![false; n];
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while ready.iter().any(|r| !r) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            kill_workers(&mut workers);
+            bail!("un worker de audio no estuvo listo a tiempo");
+        }
+        match rx.recv_timeout(left) {
+            Ok((i, line)) => {
+                eprintln!("[worker {i}] {line}");
+                if line.contains("READY") {
+                    ready[i] = true;
+                }
+            }
+            Err(_) => {
+                kill_workers(&mut workers);
+                bail!("un worker de audio no estuvo listo a tiempo");
+            }
+        }
+    }
+
+    let mut capture = match spawn_capture(&source) {
+        Ok(c) => c,
+        Err(e) => {
+            kill_workers(&mut workers);
+            return Err(e);
+        }
+    };
+    let cap_out = capture
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("sin tuberia de captura"))?;
+    let mut playback = match spawn_playback() {
+        Ok(p) => p,
+        Err(e) => {
+            kill_workers(&mut workers);
+            return Err(e);
+        }
+    };
+    let play_in = match take_wav_stdin(&mut playback) {
+        Ok(s) => s,
+        Err(e) => {
+            kill_workers(&mut workers);
+            return Err(e);
+        }
+    };
+
+    let monitor_in = Arc::new(Mutex::new(None));
+    let monitor = if monitor_on {
+        match spawn_monitor_playback() {
+            Ok(mut child) => match take_wav_stdin(&mut child) {
+                Ok(stdin) => {
+                    *monitor_in.lock().unwrap() = Some(stdin);
+                    Some(child)
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    kill_workers(&mut workers);
+                    return Err(e);
+                }
+            },
+            Err(e) => {
+                let _ = capture.kill();
+                let _ = capture.wait();
+                let _ = playback.kill();
+                let _ = playback.wait();
+                kill_workers(&mut workers);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    // cadena: captura -> worker[0] -> ... -> worker[n-1] -> reproduccion
+    let levels = Arc::new(Levels::default());
+    let mut pumps = Vec::with_capacity(n + 1);
+    let mut prev_out: Box<dyn Read + Send> = Box::new(cap_out);
+    for (idx, w) in workers.iter_mut().enumerate() {
+        let w_in = match w.stdin.take() {
+            Some(s) => s,
+            None => {
+                kill_workers(&mut workers);
+                bail!("un worker de audio no tiene stdin");
+            }
+        };
+        let src = prev_out;
+        let meter = if idx == 0 {
+            Some((levels.clone(), true))
+        } else {
+            None
+        };
+        pumps.push(thread::spawn(move || copy_pump_metered(src, w_in, meter)));
+        match w.stdout.take() {
+            Some(s) => prev_out = Box::new(s),
+            None => {
+                kill_workers(&mut workers);
+                bail!("un worker de audio no tiene stdout");
+            }
+        }
+    }
+    pumps.push(spawn_fx_pump(
+        prev_out,
+        play_in,
+        monitor_in.clone(),
+        fx_shared,
+        levels.clone(),
+    ));
+
+    Ok(Pipeline {
+        capture,
+        playback,
+        monitor,
+        monitor_in,
+        workers,
+        pumps,
+        levels,
+    })
+}
+
+fn wpctl_status() -> String {
+    match Command::new("wpctl").arg("status").output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+fn extract_id(line: &str) -> Option<u32> {
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_suffix('.').and_then(|n| n.parse::<u32>().ok()))
+}
+
+fn parse_default_source(status: &str) -> Option<u32> {
+    let mut in_sources = false;
+    for line in status.lines() {
+        if line.contains("Sources:") {
+            in_sources = true;
+            continue;
+        }
+        if in_sources
+            && (line.contains("Filters:")
+                || line.contains("Streams:")
+                || line.contains("Devices:")
+                || line.contains("Sinks:")
+                || line.contains("Video"))
+        {
+            in_sources = false;
+        }
+        if in_sources && line.contains('*') {
+            if let Some(id) = extract_id(line) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn find_node_id(status: &str, name: &str) -> Option<u32> {
+    for line in status.lines() {
+        if line.contains(name) {
+            if let Some(id) = extract_id(line) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn node_name_for_id(id: u32) -> Option<String> {
+    let out = Command::new("wpctl")
+        .args(["inspect", &id.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.split("node.name =").nth(1) {
+            let name = rest.trim().trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl Engine {
+    fn status_reply(&self) -> Reply {
+        let active = self.pipeline.is_some();
+        let (level_in, level_out) = match &self.pipeline {
+            Some(p) => (Some(p.levels.get_in()), Some(p.levels.get_out())),
+            None => (None, None),
+        };
+        Reply {
+            ok: true,
+            active,
+            level_in,
+            level_out,
+            fx: Some(self.fx.clone()),
+            monitor: Some(self.monitor),
+            engine: active.then(|| self.engine.clone()),
+            model: active.then(|| self.model.clone()),
+            preset: active.then(|| self.preset.clone()),
+            source: if active { self.source.clone() } else { None },
+            uptime_s: self.started_at.map(|t| t.elapsed().as_secs()),
+            voice_mode: (active && self.voice_count > 0).then(|| self.voice_mode.clone()),
+            voice_count: (active && self.voice_count > 0).then_some(self.voice_count),
+            message: None,
+        }
+    }
+
+    fn stop_raw_monitor(&mut self) {
+        if let Some(mut raw) = self.raw_monitor.take() {
+            let _ = raw.process.kill();
+            let _ = raw.process.wait();
+        }
+    }
+
+    fn start_raw_monitor(&mut self) -> Result<()> {
+        self.stop_raw_monitor();
+        // Escucha directa nativa de PipeWire (sin pw-cat -r | pump | pw-cat -p).
+        // Ese pipe en crudo hacia pw-cat -p rellenaba con ceros 1 de cada 4 bloques
+        // (25 % de glitches periodicos = sonido robotico), tanto en auriculares como
+        // en altavoces. pw-loopback enlaza el micro real con la salida por defecto
+        // dentro del grafo de PipeWire, sin retardo artificial ni cortes.
+        let mut cmd = Command::new("pw-loopback");
+        cmd.args(["-n", "openkrisp-monitor", "-c", "1", "-m", "MONO", "-l", "10"]);
+        if let Some(src) = self.monitor_source.as_deref() {
+            if !src.trim().is_empty() {
+                cmd.args(["-C", src]);
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child(&mut cmd);
+        let process = cmd
+            .spawn()
+            .context("no se pudo iniciar el monitoreo directo (pw-loopback)")?;
+        self.raw_monitor = Some(RawMonitor { process });
+        Ok(())
+    }
+
+    fn sync_idle_monitor(&mut self) {
+        if self.pipeline.is_none() && self.monitor {
+            if self.raw_monitor.is_none() {
+                if let Err(e) = self.start_raw_monitor() {
+                    eprintln!("[openkrisp] no se pudo iniciar monitoreo directo: {e:#}");
+                }
+            }
+        } else {
+            self.stop_raw_monitor();
+        }
+    }
+
+    fn set_monitor(&mut self, enabled: bool, source: Option<String>) -> Result<()> {
+        self.monitor_source = source;
+        if let Some(p) = self.pipeline.as_mut() {
+            if enabled {
+                if p.monitor.is_none() {
+                    let mut child = spawn_monitor_playback()?;
+                    let stdin = take_wav_stdin(&mut child)?;
+                    if let Ok(mut guard) = p.monitor_in.lock() {
+                        *guard = Some(stdin);
+                    }
+                    p.monitor = Some(child);
+                }
+            } else {
+                if let Ok(mut guard) = p.monitor_in.lock() {
+                    guard.take();
+                }
+                if let Some(mut child) = p.monitor.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            self.monitor = enabled;
+        } else if enabled {
+            self.start_raw_monitor()?;
+            self.monitor = true;
+        } else {
+            self.monitor = false;
+            self.stop_raw_monitor();
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if let Some(mut p) = self.pipeline.take() {
+            if let Ok(mut guard) = p.monitor_in.lock() {
+                guard.take();
+            }
+            if let Some(mut m) = p.monitor.take() {
+                let _ = m.kill();
+                let _ = m.wait();
+            }
+            let _ = p.capture.kill();
+            let _ = p.playback.kill();
+            for w in p.workers.iter_mut() {
+                let _ = w.kill();
+            }
+            let _ = p.capture.wait();
+            let _ = p.playback.wait();
+            for w in p.workers.iter_mut() {
+                let _ = w.wait();
+            }
+            for t in p.pumps {
+                let _ = t.join();
+            }
+        }
+        self.stop_raw_monitor();
+        if let Some(mut lb) = self.loopback.take() {
+            let _ = lb.kill();
+            let _ = lb.wait();
+        }
+        if let Some(prev) = self.prev_default_source.take() {
+            let _ = Command::new("wpctl")
+                .args(["set-default", &prev.to_string()])
+                .output();
+        }
+        self.fx_shared = None;
+        self.started_at = None;
+        Ok(())
+    }
+
+    fn set_fx(&mut self, fx: FxConfig) {
+        self.fx = fx;
+        if let Some(shared) = &self.fx_shared {
+            if let Ok(mut guard) = shared.lock() {
+                *guard = Enhancement::new(&self.fx);
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        engine: &str,
+        model: &str,
+        preset: &str,
+        source: Option<String>,
+        set_default: bool,
+        voice: Vec<String>,
+        voice_mode: &str,
+        voice_threshold: Option<f32>,
+        fx: Option<FxConfig>,
+        monitor: Option<bool>,
+    ) -> Result<()> {
+        let engine = if engine.trim().is_empty() {
+            DEFAULT_ENGINE
+        } else {
+            engine.trim()
+        };
+        if engine != "dpdf" && engine != "dsp" {
+            bail!("motor desconocido: {engine} (usa dpdf o dsp)");
+        }
+        let model = if model.trim().is_empty() {
+            DEFAULT_MODEL
+        } else {
+            model
+        };
+        let preset = if preset.trim().is_empty() {
+            "podcast"
+        } else {
+            preset
+        };
+        let voice_mode = if voice_mode.trim().is_empty() {
+            "exclude"
+        } else {
+            voice_mode.trim()
+        };
+        if !voice.is_empty() && voice_mode != "exclude" && voice_mode != "only" {
+            bail!("voice-mode invalido: {voice_mode} (usa exclude u only)");
+        }
+        if !voice.is_empty() && engine == "dsp" {
+            bail!("el filtro de voz solo esta disponible con el motor dpdf");
+        }
+        let fx = fx.unwrap_or_else(|| self.fx.clone());
+        self.fx = fx.clone();
+        let fx_shared = Arc::new(Mutex::new(Enhancement::new(&fx)));
+        let monitor = monitor.unwrap_or(self.monitor);
+        self.monitor = monitor;
+        self.monitor_source = source.clone();
+
+        // Validar el motor antes de tocar el audio en vivo.
+        let mut denoiser = None;
+        let mut worker_cmds: Vec<Command> = Vec::new();
+        if engine == "dsp" {
+            let base = denoise::make(model)?;
+            let preset_enum = Preset::parse(preset)?;
+            denoiser = Some(VoiceChain::wrap(base, preset_enum));
+        } else {
+            // El denoiser va primero y el filtro de voz clasifica su salida limpia
+            // (la matricula se mejora con DPDFNet para comparar en las mismas condiciones).
+            worker_cmds.push(worker_command(engine, model)?);
+            if !voice.is_empty() {
+                worker_cmds.push(gate_command(
+                    &voice,
+                    voice_mode,
+                    voice_threshold,
+                    engine == "dpdf",
+                )?);
+            }
+        }
+        self.stop()?;
+
+        // Resolver el micro real ANTES de cambiar el micro por defecto:
+        // si no, la captura se conectaria a nuestro propio micro virtual.
+        let status = wpctl_status();
+        let prev_default = parse_default_source(&status);
+        let mut capture_source = source.clone();
+        if capture_source.is_none() {
+            if let Some(id) = prev_default {
+                capture_source = node_name_for_id(id);
+            }
+        }
+
+        let mut loopback = spawn_loopback()?;
+        thread::sleep(Duration::from_millis(500));
+        if let Ok(Some(status)) = loopback.try_wait() {
+            bail!("pw-loopback termino antes de tiempo ({status})");
+        }
+        self.loopback = Some(loopback);
+
+        if set_default {
+            self.prev_default_source = prev_default;
+            let status = wpctl_status();
+            if let Some(id) = find_node_id(&status, MIC_NAME) {
+                let _ = Command::new("wpctl")
+                    .args(["set-default", &id.to_string()])
+                    .output();
+            }
+        }
+
+        let spawned = match engine {
+            "dsp" => spawn_pipeline_dsp(
+                denoiser.expect("el motor dsp siempre prepara un denoiser"),
+                capture_source,
+                fx_shared.clone(),
+                monitor,
+            ),
+            _ => spawn_pipeline_worker(worker_cmds, capture_source, fx_shared.clone(), monitor),
+        };
+        let pipeline = match spawned {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(mut lb) = self.loopback.take() {
+                    let _ = lb.kill();
+                    let _ = lb.wait();
+                }
+                if let Some(prev) = self.prev_default_source.take() {
+                    let _ = Command::new("wpctl")
+                        .args(["set-default", &prev.to_string()])
+                        .output();
+                }
+                return Err(e);
+            }
+        };
+        self.pipeline = Some(pipeline);
+        self.fx_shared = Some(fx_shared);
+
+        thread::sleep(Duration::from_millis(300));
+        let capture_dead = self
+            .pipeline
+            .as_mut()
+            .and_then(|p| p.capture.try_wait().ok().flatten());
+        let playback_dead = self
+            .pipeline
+            .as_mut()
+            .and_then(|p| p.playback.try_wait().ok().flatten());
+        let worker_dead = match self.pipeline.as_mut() {
+            Some(p) => p
+                .workers
+                .iter_mut()
+                .any(|w| w.try_wait().ok().flatten().is_some()),
+            None => false,
+        };
+        if capture_dead.is_some() || playback_dead.is_some() || worker_dead {
+            let _ = self.stop();
+            bail!("el audio no pudo iniciarse; revisa la fuente y el motor");
+        }
+
+        self.engine = engine.to_string();
+        if engine == "dpdf" {
+            self.model = if model.starts_with("dpdfnet") {
+                model.to_string()
+            } else {
+                DEFAULT_DPDF_MODEL.to_string()
+            };
+            self.preset = "raw".to_string();
+        } else {
+            self.model = model.to_string();
+            self.preset = preset.to_string();
+        }
+        self.source = source;
+        self.voice_mode = voice_mode.to_string();
+        self.voice_count = voice.len();
+        self.started_at = Some(Instant::now());
+        Ok(())
+    }
+}
+
+fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool> {
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        reader.read_line(&mut line)?;
+    }
+    let req: Request = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(e) => {
+            let reply = Reply::error(format!("peticion invalida: {e}"));
+            let _ = serde_json::to_writer(&mut stream, &reply);
+            let _ = stream.write_all(b"\n");
+            return Ok(false);
+        }
+    };
+
+    let mut quit = false;
+    let reply = match req {
+        Request::Start {
+            engine: engine_name,
+            model,
+            preset,
+            source,
+            set_default,
+            voice,
+            voice_mode,
+            voice_threshold,
+            fx,
+            monitor,
+        } => {
+            let engine_name = engine_name.unwrap_or_else(|| DEFAULT_ENGINE.to_string());
+            let model = model.unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            let preset = preset.unwrap_or_else(|| "podcast".to_string());
+            let voice = voice.unwrap_or_default();
+            let voice_mode = voice_mode.unwrap_or_else(|| "exclude".to_string());
+            match engine.start(
+                &engine_name,
+                &model,
+                &preset,
+                source,
+                set_default.unwrap_or(true),
+                voice,
+                &voice_mode,
+                voice_threshold,
+                fx,
+                monitor,
+            ) {
+                Ok(()) => engine.status_reply(),
+                Err(e) => {
+                    engine.sync_idle_monitor();
+                    let mut r = Reply::error(format!("{e:#}"));
+                    r.active = engine.pipeline.is_some();
+                    r.monitor = Some(engine.monitor);
+                    r
+                }
+            }
+        }
+        Request::SetFx { fx } => {
+            engine.set_fx(fx);
+            engine.status_reply()
+        }
+        Request::SetMonitor { enabled, source } => match engine.set_monitor(enabled, source) {
+            Ok(()) => engine.status_reply(),
+            Err(e) => {
+                let mut r = Reply::error(format!("{e:#}"));
+                r.monitor = Some(engine.monitor);
+                r
+            }
+        },
+        Request::Stop => match engine.stop() {
+            Ok(()) => {
+                engine.sync_idle_monitor();
+                engine.status_reply()
+            }
+            Err(e) => Reply::error(format!("{e:#}")),
+        },
+        Request::Status => engine.status_reply(),
+        Request::Quit => {
+            let _ = engine.stop();
+            quit = true;
+            engine.status_reply()
+        }
+    };
+    serde_json::to_writer(&mut stream, &reply)?;
+    stream.write_all(b"\n")?;
+    Ok(quit)
+}
+
+fn run_daemon() -> Result<()> {
+    let sock = socket_path();
+    if UnixStream::connect(&sock).is_ok() {
+        bail!("ya hay un daemon de OpenKrisp corriendo");
+    }
+    let _ = fs::remove_file(&sock);
+    if let Some(parent) = sock.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let listener = UnixListener::bind(&sock)
+        .with_context(|| format!("no se pudo abrir {}", sock.display()))?;
+    let mut engine = Engine {
+        engine: DEFAULT_ENGINE.to_string(),
+        model: DEFAULT_MODEL.to_string(),
+        preset: "podcast".to_string(),
+        ..Default::default()
+    };
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[openkrisp] accept: {e}");
+                continue;
+            }
+        };
+        match handle_connection(stream, &mut engine) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => eprintln!("[openkrisp] conexion: {e:#}"),
+        }
+    }
+    let _ = engine.stop();
+    let _ = fs::remove_file(&sock);
+    Ok(())
+}
+
+fn request(req: serde_json::Value) -> Result<Option<Reply>> {
+    let mut stream = match UnixStream::connect(socket_path()) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    stream.write_all(req.to_string().as_bytes())?;
+    stream.write_all(b"\n")?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        bail!("el daemon cerro la conexion sin responder");
+    }
+    Ok(Some(serde_json::from_str(line.trim()).context("respuesta invalida del daemon")?))
+}
+
+fn ensure_daemon() -> Result<()> {
+    if UnixStream::connect(socket_path()).is_ok() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("no se pudo ubicar el ejecutable")?;
+    let dir = state_dir();
+    fs::create_dir_all(&dir).ok();
+    let log_path = dir.join("daemon.log");
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("no se pudo abrir {}", log_path.display()))?;
+    let log_err = log.try_clone()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().context("no se pudo iniciar el daemon")?;
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(50));
+        if UnixStream::connect(socket_path()).is_ok() {
+            return Ok(());
+        }
+    }
+    bail!(
+        "el daemon no respondio; revisa {}",
+        log_path.display()
+    )
+}
+
+fn print_status(r: &Reply) {
+    if r.active {
+        let engine = r.engine.as_deref().unwrap_or(DEFAULT_ENGINE);
+        let source = r.source.as_deref().unwrap_or("microfono por defecto");
+        let up = r.uptime_s.unwrap_or(0);
+        let voice = match (&r.voice_mode, r.voice_count) {
+            (Some(m), Some(n)) => format!(" · filtro de voz {m} ({n} muestra(s))"),
+            _ => String::new(),
+        };
+        if engine == "dpdf" {
+            println!("OpenKrisp encendido · motor dpdf (DPDFNet8 48 kHz, latencia ~40 ms) · fuente: {source}{voice} · {up}s");
+        } else {
+            let model = r.model.as_deref().unwrap_or(DEFAULT_MODEL);
+            let preset = r.preset.as_deref().unwrap_or("podcast");
+            println!("OpenKrisp encendido · motor dsp · modelo {model} · preset {preset} · fuente: {source} · {up}s");
+        }
+    } else {
+        println!("OpenKrisp apagado");
+    }
+}
+
+fn cmd_on(
+    engine: String,
+    model: String,
+    preset: String,
+    source: Option<String>,
+    no_default: bool,
+    voice: Vec<String>,
+    voice_mode: String,
+    voice_threshold: Option<f32>,
+) -> Result<()> {
+    ensure_daemon()?;
+    let req = serde_json::json!({
+        "cmd": "start",
+        "engine": engine,
+        "model": model,
+        "preset": preset,
+        "source": source,
+        "set_default": !no_default,
+        "voice": voice,
+        "voice_mode": voice_mode,
+        "voice_threshold": voice_threshold,
+    });
+    let reply = request(req)?.ok_or_else(|| anyhow!("daemon no disponible"))?;
+    if reply.ok {
+        if reply.engine.as_deref() == Some("dpdf") {
+            println!(
+                "OpenKrisp encendido (motor dpdf: DPDFNet8 48 kHz streaming, latencia ~40 ms). Elige \"OpenKrisp Mic\" como microfono en tus apps."
+            );
+        } else {
+            println!(
+                "OpenKrisp encendido (motor dsp, modelo {}, preset {}). Elige \"OpenKrisp Mic\" como microfono en tus apps.",
+                reply.model.as_deref().unwrap_or(DEFAULT_MODEL),
+                reply.preset.as_deref().unwrap_or("podcast"),
+            );
+        }
+        if let (Some(mode), Some(count)) = (&reply.voice_mode, reply.voice_count) {
+            println!("Filtro de voz activo: modo {mode}, {count} muestra(s) de referencia.");
+        }
+        Ok(())
+    } else {
+        bail!(reply.message.unwrap_or_else(|| "no se pudo encender".into()))
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::On {
+            engine,
+            model,
+            preset,
+            source,
+            no_default,
+            voice,
+            voice_mode,
+            voice_threshold,
+        } => cmd_on(
+            engine,
+            model,
+            preset,
+            source,
+            no_default,
+            voice,
+            voice_mode,
+            voice_threshold,
+        ),
+        Cmd::Off => {
+            match request(serde_json::json!({ "cmd": "stop" }))? {
+                None => println!("OpenKrisp ya estaba apagado"),
+                Some(r) if r.ok => println!("OpenKrisp apagado"),
+                Some(r) => bail!(r.message.unwrap_or_else(|| "no se pudo apagar".into())),
+            }
+            Ok(())
+        }
+        Cmd::Status => {
+            match request(serde_json::json!({ "cmd": "status" }))? {
+                None => println!("OpenKrisp apagado (sin daemon)"),
+                Some(r) => print_status(&r),
+            }
+            Ok(())
+        }
+        Cmd::Quit => {
+            match request(serde_json::json!({ "cmd": "quit" }))? {
+                None => println!("OpenKrisp ya estaba apagado"),
+                Some(_) => println!("OpenKrisp detenido y daemon cerrado"),
+            }
+            Ok(())
+        }
+        Cmd::Daemon => run_daemon(),
+    }
+}
