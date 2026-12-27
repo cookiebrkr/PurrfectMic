@@ -6,10 +6,10 @@ microfono virtual. Esta version nativa esta escrita en Rust + Slint: no necesita
 
 El microfono virtual usa VB-CABLE (VB-Audio Virtual Cable), un driver de audio virtual
 firmado por Microsoft. El instalador de PurrfectMic instala VB-CABLE en modo silencioso y
-renombra sus dos endpoints para que aparezcan con el nombre de la app:
+renombra sus dos endpoints y el adaptador para que aparezcan con el nombre de la app:
 
-    Salida  ->  "PurrfectMic (VB-Audio Virtual Cable)"
-    Entrada ->  "PurrfectMic Mic (VB-Audio Virtual Cable)"
+    Salida  ->  "PurrfectMic (PurrfectMic Virtual Audio)"
+    Entrada ->  "PurrfectMic Mic (PurrfectMic Virtual Audio)"
 
 El driver sigue siendo VB-CABLE; el renombrado es cosmetico (una propiedad de los
 dispositivos de audio en el registro de Windows).
@@ -33,9 +33,9 @@ USO
 - En PurrfectMic elige tu microfono real (o deja el predeterminado; la app nunca usa el
   microfono virtual como micro de captura).
 - Pulsa el boton de encendido (abajo a la izquierda). La voz procesada se envia a
-  "PurrfectMic (VB-Audio Virtual Cable)".
+  "PurrfectMic (PurrfectMic Virtual Audio)".
 - En Discord, Zoom, Meet, OBS, etc. elige como microfono:
-      "PurrfectMic Mic (VB-Audio Virtual Cable)"
+      "PurrfectMic Mic (PurrfectMic Virtual Audio)"
 - El motor por defecto es DPDFNet8 48 kHz (~40 ms). DFN3 es un modo liviano alternativo.
   Puedes cambiar de motor (DPDFNet8 / DFN3) o de microfono con el microfono encendido: la
   app reinicia el motor en caliente sin apagarlo (el audio se corta un momento mientras se

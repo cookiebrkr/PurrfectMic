@@ -160,8 +160,10 @@ proceso, sin daemon ni Python):
   continuo a 48 kHz mono y salida procesada al endpoint de salida **`PurrfectMic`**. El
   microfono virtual es **VB-CABLE** (VB-Audio Virtual Cable, firmado por Microsoft) con sus
   endpoints renombrados a **`PurrfectMic`** (salida) y **`PurrfectMic Mic`** (entrada): en
-  Windows se ven como `PurrfectMic (VB-Audio Virtual Cable)` y
-  `PurrfectMic Mic (VB-Audio Virtual Cable)`. La app busca primero cualquier salida que
+  Windows se ven como `PurrfectMic (PurrfectMic Virtual Audio)` y
+  `PurrfectMic Mic (PurrfectMic Virtual Audio)` (tambien se renombra el adaptador a
+  "PurrfectMic Virtual Audio"; el driver de VB-CABLE sigue siendo el original firmado). La
+  app busca primero cualquier salida que
   contenga `purrfectmic`, oculta los endpoints virtuales de la lista de micros y nunca los usa
   como micro real ni como salida de "Escucharse" (`is_virtual_endpoint`). "Escucharse" usa la
   salida real por defecto (voces procesadas con el micro encendido; micro directo si esta
@@ -183,7 +185,7 @@ proceso, sin daemon ni Python):
   encendido (se reinicia el pipeline en caliente: pausa breve mientras carga el motor). La
   pestana **Filtro de voz** esta oculta en la build de produccion de Windows
   (`SHOW_VOICE_FILTER=false`; el codigo del filtro sigue en el motor/daemon de Linux).
-- **Actualizador** (solo Windows): pie de ventana con `v0.4.3` e icono de actualizacion (el
+- **Actualizador** (solo Windows): pie de ventana con `v0.4.4` e icono de actualizacion (el
   texto solo aparece al pasar el raton o mientras trabaja; punto accent si hay version nueva);
   comprobacion automatica al arrancar. El script `windows/updater/updater.ps1` (incrustado
   en el exe) consulta por defecto la ultima release de GitHub del repo o un manifiesto JSON
@@ -205,14 +207,14 @@ proceso, sin daemon ni Python):
 - **Artefactos**: `dist_windows/PurrfectMicSetup.exe` (instalador Inno Setup con
   `PurrfectMic.exe`, modelos, runtime, VB-CABLE oficial y scripts de renombrado).
 - **Verificado en Windows 11 build 26300 (27/12/2026)**: compilacion nativa de la app
-  (Rust 1.101 MSVC); instalador 0.4.3 generado y probado (instalacion silenciosa, renombrado
+  (Rust 1.101 MSVC); instalador 0.4.4 generado y probado (instalacion silenciosa, renombrado
   de endpoints, desinstalacion que restaura nombres y conserva los predeterminados);
   `examples/win_smoke.rs` (`loop`, `engine`, `switch`, `e2e` con voz TTS) confirma el bucle de
   audio, la deteccion `PurrfectMic`/`PurrfectMic Mic`, el motor DPDFNet8 entregando audio en
   el endpoint renombrado y el cambio de motor en caliente; en la app instalada se probaron
   con la UI real: encender/apagar, cambio DPDFNet8 <-> DFN3 en vivo, cambio de microfono en
   vivo, Restablecer FX en vivo, Ganancia hasta +50 dB, pestana Filtro de voz oculta y el
-  actualizador (auto-comprobacion contra un manifiesto local -> "Actualizar a v0.4.3" ->
+  actualizador (auto-comprobacion contra un manifiesto local -> "Actualizar a v0.4.4" ->
   descarga -> SHA-256 -> cierre de la app -> instalacion silenciosa -> reapertura).
   **Pendiente**: prueba de audio real con un micro fisico hablando (el test `engine` sin voz
   da salida ~0, como es esperable) y publicar las releases para que el actualizador por

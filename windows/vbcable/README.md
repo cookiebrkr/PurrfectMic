@@ -5,8 +5,11 @@ audio virtual y renombra sus endpoints para que aparezcan con el nombre de la ap
 
 | Flujo | Endpoint original | Nombre visible tras el script |
 | --- | --- | --- |
-| Salida (render) | `CABLE Input (VB-Audio Virtual Cable)` | `PurrfectMic (VB-Audio Virtual Cable)` |
-| Entrada (capture) | `CABLE Output (VB-Audio Virtual Cable)` | `PurrfectMic Mic (VB-Audio Virtual Cable)` |
+| Salida (render) | `CABLE Input (VB-Audio Virtual Cable)` | `PurrfectMic (PurrfectMic Virtual Audio)` |
+| Entrada (capture) | `CABLE Output (VB-Audio Virtual Cable)` | `PurrfectMic Mic (PurrfectMic Virtual Audio)` |
+
+También se renombra el adaptador (dispositivo) de `VB-Audio Virtual Cable` a
+`PurrfectMic Virtual Audio` (campo `FriendlyName` del dispositivo raíz en el registro).
 
 - El driver es VB-CABLE, **firmado por Microsoft**: no hace falta desactivar Secure Boot,
   ni `testsigning`, ni reiniciar el modo de pruebas.
@@ -44,9 +47,16 @@ Windows guarda los endpoints de audio en
   (`VB-Audio Virtual Cable`, el nombre entre paréntesis).
 
 El script identifica los endpoints cuyo `InterfaceFriendlyName` contiene
-`VB-Audio Virtual Cable` y cuyo `DeviceDesc` es `CABLE Input` (render) o `CABLE Output`
-(capture), y cambia solo el `DeviceDesc` por `PurrfectMic` y `PurrfectMic Mic`. El nombre
-entre paréntesis se conserva para mantener la atribución de VB-CABLE.
+`VB-Audio Virtual Cable` (o ya es `PurrfectMic Virtual Audio`) y cuyo `DeviceDesc` es
+`CABLE Input` (render) o `CABLE Output` (capture), y cambia:
+- `DeviceDesc` → `PurrfectMic` / `PurrfectMic Mic`.
+- `InterfaceFriendlyName` → `PurrfectMic Virtual Audio`.
+- `FriendlyName` del dispositivo raíz `ROOT\MEDIA\...` de VB-CABLE → `PurrfectMic Virtual
+  Audio` (en el Administrador de dispositivos).
+
+La app y WASAPI ven `PurrfectMic (PurrfectMic Virtual Audio)` y
+`PurrfectMic Mic (PurrfectMic Virtual Audio)`. `restore-endpoints.ps1` revierte los tres
+cambios (y elimina el `FriendlyName` añadido al dispositivo).
 
 La clave `Properties` es propiedad de `SYSTEM` y `Administradores` solo tiene el permiso
 `SetValue`; por eso el script abre la clave con `RegistryRights.SetValue` (con
@@ -55,8 +65,8 @@ La clave `Properties` es propiedad de `SYSTEM` y `Administradores` solo tiene el
 
 ## Límites
 
-- Es un cambio **cosmético y no oficial**: el driver sigue siendo VB-CABLE y en el
-  Administrador de dispositivos se sigue viendo "VB-Audio Virtual Cable".
+- Es un cambio **cosmético y no oficial**: el driver sigue siendo VB-CABLE (firma,
+  proveedor y servicio son de VB-Audio; en las propiedades del dispositivo se ve VB-Audio).
 - Una actualización/reinstalación de VB-CABLE puede regenerar los endpoints con sus
   nombres originales; hay que volver a ejecutar `rename-endpoints.ps1` (como
   administrador).
@@ -78,8 +88,10 @@ su web.
 - `fetch-vbcable.ps1` descarga `VBCABLE_Driver_Pack46.zip` (SHA-256
   `BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90`).
 - Instalación desde el instalador de PurrfectMic y renombrado: WASAPI enumera
-  `PurrfectMic (VB-Audio Virtual Cable)` y `PurrfectMic Mic (VB-Audio Virtual Cable)`.
-- Desinstalación: restaura `CABLE Input` / `CABLE Output`.
+  `PurrfectMic (PurrfectMic Virtual Audio)` y `PurrfectMic Mic (PurrfectMic Virtual Audio)`;
+  el dispositivo raíz aparece como `PurrfectMic Virtual Audio`.
+- Desinstalación: restaura `CABLE Input` / `CABLE Output`, `VB-Audio Virtual Cable` y
+  elimina el `FriendlyName` del dispositivo.
 - `examples/win_smoke.rs`:
   - `loop`: tono de 440 Hz por `PurrfectMic`, grabado desde `PurrfectMic Mic` (OK).
   - `engine`: arranca el motor real con el micro USB (ignora el micro virtual como

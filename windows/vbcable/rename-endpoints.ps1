@@ -1,22 +1,29 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Renombra los endpoints de VB-CABLE para que aparezcan como "PurrfectMic" (salida) y
-    "PurrfectMic Mic" (entrada).
+    Renombra los endpoints y el adaptador de VB-CABLE a PurrfectMic / PurrfectMic Mic.
 
 .DESCRIPTION
     VB-CABLE (VB-Audio Virtual Cable, firmado por Microsoft) expone:
       - Render  "CABLE Input"  -> la app envia aqui la voz procesada
       - Capture "CABLE Output" -> las demas apps graban desde aqui
 
-    Este script cambia el nombre visible (PKEY_Device_DeviceDesc) de esos dos endpoints en
-    el registro de Windows (MMDevices). El resto del nombre que muestra Windows,
-    "(VB-Audio Virtual Cable)", se conserva para mantener la atribucion de VB-CABLE.
+    Este script cambia el nombre visible de esos dos endpoints y el nombre del adaptador
+    en el registro de Windows (MMDevices):
+      - PKEY_Device_DeviceDesc            "CABLE Input" / "CABLE Output"
+            -> "PurrfectMic" / "PurrfectMic Mic"
+      - PKEY_DeviceInterface_FriendlyName "VB-Audio Virtual Cable"
+            -> "PurrfectMic Virtual Audio"
+      - FriendlyName del dispositivo raiz VB-CABLE (Administrador de dispositivos)
+            -> "PurrfectMic Virtual Audio"
 
-    Es un cambio cosmetico y no oficial: no toca los binarios de VB-CABLE, no necesita
-    firma de driver ni testsigning, y funciona en cualquier equipo donde VB-CABLE este
-    instalado. Si se reinstala/actualiza VB-CABLE puede ser necesario volver a ejecutarlo.
-    Debe ejecutarse como Administrador.
+    En Sonido / WASAPI quedan como:
+      "PurrfectMic (PurrfectMic Virtual Audio)"
+      "PurrfectMic Mic (PurrfectMic Virtual Audio)"
+
+    Es un cambio cosmetico y no oficial: no toca los binarios de VB-CABLE ni necesita
+    firma de driver ni testsigning. Si se reinstala/actualiza VB-CABLE puede ser necesario
+    volver a ejecutarlo. Debe ejecutarse como Administrador.
 
     Codigos de salida: 0 correcto (renombrado o ya estaba), 2 no se encontraron los
     endpoints de VB-CABLE, 5 sin permisos de administrador, 1 error inesperado.
@@ -25,6 +32,7 @@
 param(
     [string]$RenderName = 'PurrfectMic',
     [string]$CaptureName = 'PurrfectMic Mic',
+    [string]$AdapterName = 'PurrfectMic Virtual Audio',
     [string]$VbCableMatch = 'VB-Audio Virtual Cable',
     [int]$WaitSeconds = 45
 )
@@ -46,6 +54,7 @@ if (-not (Test-IsAdmin)) {
 $DescValue = '{a45c254e-df1c-4efd-8020-67d146a850e0},2'   # PKEY_Device_DeviceDesc (nombre visible)
 $IfaceValue = '{b3f8fa53-0004-438e-9003-51a46e139bfc},6'  # PKEY_DeviceInterface_FriendlyName (adaptador)
 $MmRoot = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio'
+$EnumRoot = 'SYSTEM\CurrentControlSet\Enum\ROOT\MEDIA'
 
 function Find-VbCableEndpoint {
     param(
@@ -69,12 +78,15 @@ function Find-VbCableEndpoint {
             } finally {
                 $props.Close()
             }
-            if ($iface -like "*$VbCableMatch*" -and ($CandidateDescriptions -contains $desc)) {
+            $isVbCable = ($iface -like "*$VbCableMatch*") -or ($iface -eq $AdapterName)
+            if ($isVbCable -and ($CandidateDescriptions -contains $desc)) {
                 $found += [pscustomobject]@{
-                    Flow    = $Flow
-                    Key     = "$MmRoot\$Flow\$guid\Properties"
-                    OldName = $desc
-                    NewName = $TargetName
+                    Flow     = $Flow
+                    Key      = "$MmRoot\$Flow\$guid\Properties"
+                    OldName  = $desc
+                    NewName  = $TargetName
+                    OldIface = $iface
+                    NewIface = $AdapterName
                 }
             }
         }
@@ -84,8 +96,8 @@ function Find-VbCableEndpoint {
     return $found
 }
 
-function Set-EndpointDescription {
-    param([string]$SubKeyPath, [string]$NewName)
+function Set-RegistryString {
+    param([string]$SubKeyPath, [string]$ValueName, [string]$NewValue)
 
     # La clave Properties es propiedad de SYSTEM; Administradores solo tiene el derecho
     # SetValue. Hay que abrirla pidiendo exactamente ese derecho (Set-ItemProperty pide
@@ -98,10 +110,46 @@ function Set-EndpointDescription {
         throw "No se pudo abrir HKLM\$SubKeyPath con permiso de escritura."
     }
     try {
-        $key.SetValue($DescValue, $NewName, [Microsoft.Win32.RegistryValueKind]::String)
+        $key.SetValue($ValueName, $NewValue, [Microsoft.Win32.RegistryValueKind]::String)
     } finally {
         $key.Close()
     }
+}
+
+function Set-DeviceFriendlyName {
+    param([string]$NewName)
+
+    $changed = 0
+    $hklm = [Microsoft.Win32.Registry]::LocalMachine
+    $root = $hklm.OpenSubKey($EnumRoot)
+    if ($null -eq $root) { return $changed }
+    try {
+        foreach ($instance in $root.GetSubKeyNames()) {
+            $sub = "$EnumRoot\$instance"
+            $dev = $hklm.OpenSubKey($sub)
+            if ($null -eq $dev) { continue }
+            try {
+                $hwids = @($dev.GetValue('HardwareID', @()))
+                $desc = [string]$dev.GetValue('DeviceDesc', '')
+                $current = [string]$dev.GetValue('FriendlyName', '')
+            } finally {
+                $dev.Close()
+            }
+            $isVbCable = (($hwids -join ' ') -match 'VBAudio') -or ($desc -like "*$VbCableMatch*")
+            if (-not $isVbCable) { continue }
+            if ($current -eq $NewName) { continue }
+            try {
+                Set-RegistryString -SubKeyPath $sub -ValueName 'FriendlyName' -NewValue $NewName
+                Write-Host ("Dispositivo {0}: nombre visible -> '{1}'." -f $instance, $NewName)
+                $changed++
+            } catch {
+                Write-Host ("Aviso: no se pudo renombrar el dispositivo {0}: {1}" -f $instance, $_.Exception.Message)
+            }
+        }
+    } finally {
+        $root.Close()
+    }
+    return $changed
 }
 
 # Esperar a que VB-CABLE exponga sus endpoints (recien instalado puede tardar unos segundos).
@@ -123,12 +171,20 @@ $changed = 0
 foreach ($endpoint in @($render + $capture)) {
     if ($endpoint.OldName -eq $endpoint.NewName) {
         Write-Host ("{0}: ya se llama '{1}'." -f $endpoint.Flow, $endpoint.NewName)
-        continue
+    } else {
+        Set-RegistryString -SubKeyPath $endpoint.Key -ValueName $DescValue -NewValue $endpoint.NewName
+        Write-Host ("{0}: '{1}' -> '{2}'." -f $endpoint.Flow, $endpoint.OldName, $endpoint.NewName)
+        $changed++
     }
-    Set-EndpointDescription -SubKeyPath $endpoint.Key -NewName $endpoint.NewName
-    Write-Host ("{0}: '{1}' -> '{2}'." -f $endpoint.Flow, $endpoint.OldName, $endpoint.NewName)
-    $changed++
+    if ($endpoint.OldIface -ne $endpoint.NewIface) {
+        Set-RegistryString -SubKeyPath $endpoint.Key -ValueName $IfaceValue -NewValue $endpoint.NewIface
+        Write-Host ("{0}: adaptador '{1}' -> '{2}'." -f $endpoint.Flow, $endpoint.OldIface, $endpoint.NewIface)
+        $changed++
+    }
 }
 
-Write-Host ("Listo. Endpoints renombrados ahora: {0}. Nombres visibles: '{1}' y '{2}'." -f $changed, $RenderName, $CaptureName)
+$devChanged = Set-DeviceFriendlyName -NewName $AdapterName
+$changed += $devChanged
+
+Write-Host ("Listo. Cambios aplicados ahora: {0}. Nombres visibles: '{1}' y '{2}' (adaptador '{3}')." -f $changed, $RenderName, $CaptureName, $AdapterName)
 exit 0
