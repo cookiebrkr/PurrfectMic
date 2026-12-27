@@ -333,12 +333,14 @@ component FxSlider inherits Rectangle {
 
 component Switch inherits Rectangle {
     in-out property <bool> checked;
+    in property <bool> enabled: true;
     callback toggled(bool);
 
     width: 37px;
     height: 20px;
     border-radius: 10px;
     background: root.checked ? Theme.accent : #3a4248;
+    opacity: root.enabled ? 1 : 0.45;
     animate background { duration: 160ms; }
 
     knob := Rectangle {
@@ -355,6 +357,7 @@ component Switch inherits Rectangle {
     }
 
     touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             root.checked = !root.checked;
@@ -692,6 +695,7 @@ export component AppWindow inherits Window {
         Switch {
             x: 224px;
             y: 239px;
+            enabled: !State.busy;
             checked <=> State.monitor-enabled;
             toggled(v) => { Actions.monitor-changed(v); }
         }

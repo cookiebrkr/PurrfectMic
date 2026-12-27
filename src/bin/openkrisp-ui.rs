@@ -45,7 +45,6 @@ struct UiConfig {
     fx: FxConfig,
     voice_mode: String,
     voice_files: Vec<String>,
-    monitor_enabled: bool,
     /// URL del origen de actualizaciones (vacio = GitHub Releases de PurrfectMic).
     update_url: String,
 }
@@ -58,7 +57,6 @@ impl Default for UiConfig {
             fx: FxConfig::default(),
             voice_mode: "off".into(),
             voice_files: Vec::new(),
-            monitor_enabled: false,
             update_url: String::new(),
         }
     }
@@ -603,6 +601,7 @@ enum UiEvent {
     Sources(Vec<(String, String)>),
     VoicesPicked(Vec<PathBuf>),
     RecordDone(Result<PathBuf, String>),
+    MonitorFailed(String),
     Toast { text: String, error: bool },
     UpdateChecked { res: Result<UpdateCheck, String>, manual: bool },
     TrayShow,
@@ -952,10 +951,7 @@ fn spawn_workers(
                             }
                         })();
                         if let Err(e) = res {
-                            let _ = ev_tx.send(UiEvent::Toast {
-                                text: format!("No se pudo cambiar Escucharse: {e:#}"),
-                                error: true,
-                            });
+                            let _ = ev_tx.send(UiEvent::MonitorFailed(format!("{e:#}")));
                         }
                     }
                     Cmd::Quit => {
@@ -1047,7 +1043,9 @@ fn main() {
         s.set_mics(mics_model(&pairs));
         s.set_voice_mode(c.voice_mode.as_str().into());
         s.set_voice_files(voice_model(&c.voice_files));
-        s.set_monitor_enabled(c.monitor_enabled);
+        // "Escucharse" siempre empieza apagado: no se restaura de la sesion anterior
+        // para que la app no reproduzca nada al abrirse ni con el motor apagado.
+        s.set_monitor_enabled(false);
         apply_fx(&ui, &c.fx);
         s.set_app_version(APP_VERSION.into());
         s.set_show_voice_filter(SHOW_VOICE_FILTER);
@@ -1063,15 +1061,6 @@ fn main() {
     }
 
     let pending_update: Rc<RefCell<Option<UpdateCheck>>> = Rc::new(RefCell::new(None));
-
-    // Restaurar "Escucharse" si estaba activo en la ultima sesion.
-    if cfg.borrow().monitor_enabled {
-        let src = cfg.borrow().source.clone();
-        let _ = cmd_tx.send(Cmd::SetMonitor {
-            enabled: true,
-            source: if src.is_empty() { None } else { Some(src) },
-        });
-    }
 
     let ui_weak = ui.as_weak();
     let ui_weak_after = ui.as_weak();
@@ -1161,12 +1150,6 @@ fn main() {
             }
             #[cfg(unix)]
             let _ = (&cmd_tx, &busy);
-            if s.get_monitor_enabled() {
-                let _ = cmd_tx.send(Cmd::SetMonitor {
-                    enabled: true,
-                    source: if id.is_empty() { None } else { Some(id) },
-                });
-            }
         });
     }
     {
@@ -1236,15 +1219,20 @@ fn main() {
     }
     {
         let ui_weak = ui_weak.clone();
-        let cfg = cfg.clone();
         let cmd_tx = cmd_tx.clone();
         let deadline = deadline.clone();
         actions.on_monitor_changed(move |enabled| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let s = ui.global::<State>();
+            // Solo se puede escuchar la voz procesada con el motor encendido. Con el motor
+            // apagado no se abre ningun audio (antes se hacia un bucle micro -> salida que
+            // se acoplaba y se oia a si mismo).
+            if enabled && !s.get_active() {
+                s.set_monitor_enabled(false);
+                set_toast(&ui, &deadline, "Enciende el micrófono para escucharte", false);
+                return;
+            }
             let source = s.get_source_id().to_string();
-            cfg.borrow_mut().monitor_enabled = enabled;
-            save_config(&cfg.borrow());
             let _ = cmd_tx.send(Cmd::SetMonitor {
                 enabled,
                 source: if source.is_empty() { None } else { Some(source) },
@@ -1509,6 +1497,7 @@ fn main() {
                             }
                             Err(msg) => {
                                 s.set_active(false);
+                                s.set_monitor_enabled(false);
                                 set_toast(&ui, &deadline, msg, true);
                             }
                         }
@@ -1520,6 +1509,7 @@ fn main() {
                         match res {
                             Ok(_) => {
                                 s.set_active(false);
+                                s.set_monitor_enabled(false);
                                 s.set_level_in(0.0);
                                 s.set_level_out(0.0);
                             }
@@ -1630,6 +1620,16 @@ fn main() {
                                 set_toast(&ui, &deadline, format!("No se pudo grabar: {msg}"), true);
                             }
                         }
+                    }
+                    UiEvent::MonitorFailed(msg) => {
+                        let s = ui.global::<State>();
+                        s.set_monitor_enabled(false);
+                        set_toast(
+                            &ui,
+                            &deadline,
+                            format!("No se pudo cambiar Escucharse: {msg}"),
+                            true,
+                        );
                     }
                     UiEvent::Toast { text, error } => {
                         set_toast(&ui, &deadline, text, error);

@@ -35,7 +35,7 @@ La interfaz tiene:
 
 - Botón de encendido y medidores de entrada y salida.
 - Selector de motor (DPDFNet8 o DFN3) y de micrófono. Se pueden cambiar con el micrófono encendido: la app reinicia el audio por dentro y hay una pausa breve mientras carga el motor nuevo.
-- Interruptor "Escucharse": devuelve por tu salida de audio real lo que se envía al micrófono virtual. Con el micro encendido se oye la voz procesada; con el micro apagado, el micro directo, para comparar. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
+- Interruptor "Escucharse": devuelve por tu salida de audio real la voz procesada que se envía al micrófono virtual. Solo funciona con el micro encendido: con el motor apagado no se abre ningún audio de monitoreo, y al abrir la app siempre empieza apagado. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
 - Pestaña "Mejoras de voz", con cambios en vivo: Ganancia (-12 a +50 dB), Cuerpo (~180 Hz, ±6 dB), Claridad (~3,2 kHz, ±6 dB), Aire (~8,5 kHz, ±6 dB), Compresión (0 a 100 %, hasta 4:1 con umbral en -18 dB), Limitador a -1 dBFS y Restablecer. La ganancia alta sirve para micrófonos muy bajos; el limitador evita que la salida sature.
 - Botón "?" en la cabecera: abre una tarjeta con la latencia de cada motor y qué hace cada control de Mejoras.
 - Icono de actualización en la esquina inferior derecha.
@@ -130,7 +130,7 @@ El motor `dpdf` es el de por defecto (`dpdfnet8_48khz_hr` o `dpdfnet2_48khz_hr`)
 
 El pipeline es `pw-cat -r` (micro real) → DPDFNet8 en Rust → `pw-cat -p` → sink de `pw-loopback` → `PurrfectMic Mic`.
 
-El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa. El monitoreo directo (con el micro apagado) usa `pw-loopback`.
+El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa. El monitoreo de "Escucharse" solo se hace con el motor encendido; con el micro apagado no se abre audio.
 
 ### Filtro de voz (experimental)
 
@@ -151,7 +151,7 @@ La interfaz está en `ui/openkrisp.slint` y `src/bin/openkrisp-ui.rs` (Slint 1.1
 
 Los cambios de Mejoras se aplican en vivo con `set_fx`. En Linux, el motor y el micrófono solo se pueden cambiar con el micro apagado; en Windows se cambian en vivo.
 
-"Escucharse" está en la fila del micrófono y se puede usar aunque el micrófono virtual esté apagado: encendido, se oye la salida procesada (DPDFNet + Mejoras + filtro de voz); apagado, el micrófono directo. Se guarda como `monitor_enabled` en `ui.json` y el daemon lo controla con `set_monitor`. Conviene usar auriculares para evitar el acople.
+"Escucharse" está en la fila del micrófono y solo funciona con el micro encendido: se oye la salida procesada (DPDFNet + Mejoras + filtro de voz). Si el motor está apagado, el interruptor no se activa y no se abre ningún audio; al abrir la app siempre empieza apagado y al apagar el micro el monitoreo se corta solo. El daemon lo controla con `set_monitor`. Conviene usar auriculares para evitar el acople.
 
 La configuración de la interfaz está en `~/.config/openkrisp/ui.json` y las muestras grabadas en `~/.config/openkrisp/samples/`.
 

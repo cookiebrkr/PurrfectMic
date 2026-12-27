@@ -41,8 +41,9 @@ mod imp {
             "loop" => loop_test(),
             "engine" => engine_test(extra),
             "switch" => switch_test(),
+            "monitor" => monitor_test(),
             "e2e" => e2e_test(extra),
-            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch o e2e <wav>)")),
+            other => Err(format!("modo desconocido '{other}' (usa loop, engine, switch, monitor o e2e <wav>)")),
         };
         if let Err(e) = result {
             eprintln!("FALLO: {e}");
@@ -356,6 +357,91 @@ mod imp {
             return Err("no se detectó audio procesado en el micro virtual".into());
         }
         println!("[e2e] OK: el motor procesa y entrega audio en los endpoints renombrados");
+        Ok(())
+    }
+
+    /// "Escucharse" solo funciona con el motor encendido: con el motor apagado no se abre
+    /// ningun audio (ni al arrancar la app), y al apagar el motor el monitoreo se corta.
+    fn monitor_test() -> Result<(), String> {
+        let call = |req: serde_json::Value, secs: u64| -> Result<serde_json::Value, String> {
+            win_engine::handle_request(req, Duration::from_secs(secs))
+                .map_err(|e| format!("{e:#}"))
+        };
+        let flag = |v: &serde_json::Value, key: &str| -> bool {
+            v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
+        };
+
+        // 1) Con el motor apagado, activar Escucharse se rechaza y el estado queda apagado.
+        let idle = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": true}),
+            10,
+        )?;
+        println!("[monitor] encender con motor apagado -> {idle}");
+        if flag(&idle, "ok") || flag(&idle, "monitor") {
+            return Err("Escucharse no debe activarse con el motor apagado".into());
+        }
+
+        // 2) Con el motor encendido (entrada virtual, como en e2e), se activa y se apaga en vivo.
+        let host = cpal::default_host();
+        let virt_in = find_device(&host, true, &["purrfectmic mic", "purrfectmic"])?;
+        let virt_name = virt_in.to_string();
+        let start = call(
+            serde_json::json!({
+                "cmd": "start",
+                "engine": "dpdf",
+                "model": "dpdfnet8_48khz_hr",
+                "preset": "podcast",
+                "source": virt_name
+            }),
+            75,
+        )?;
+        println!(
+            "[monitor] start -> ok={:?} mensaje={:?}",
+            start.get("ok"),
+            start.get("message")
+        );
+        if !flag(&start, "ok") {
+            return Err("no arranco el motor para probar Escucharse".into());
+        }
+
+        let on = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": true}),
+            10,
+        )?;
+        println!("[monitor] encender con motor activo -> {on}");
+        if !flag(&on, "ok") || !flag(&on, "monitor") {
+            return Err("Escucharse no se activo con el motor encendido".into());
+        }
+        let off = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": false}),
+            10,
+        )?;
+        println!("[monitor] apagar en vivo -> ok={:?} monitor={:?}", off.get("ok"), off.get("monitor"));
+        if !flag(&off, "ok") || flag(&off, "monitor") {
+            return Err("Escucharse no se apago en vivo".into());
+        }
+
+        // 3) Activar Escucharse y apagar el motor: el monitoreo debe cortarse solo.
+        let _ = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": true}),
+            10,
+        )?;
+        let stop = call(serde_json::json!({"cmd": "stop"}), 10)?;
+        println!("[monitor] stop con Escucharse activo -> {stop}");
+        if flag(&stop, "active") || flag(&stop, "monitor") {
+            return Err("apagar el motor dejo Escucharse encendido".into());
+        }
+        let after = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": true}),
+            10,
+        )?;
+        println!("[monitor] encender tras apagar el motor -> {after}");
+        if flag(&after, "ok") || flag(&after, "monitor") {
+            return Err("Escucharse volvio a activarse con el motor apagado".into());
+        }
+
+        let _ = call(serde_json::json!({"cmd": "quit"}), 10);
+        println!("[monitor] OK: Escucharse solo funciona con el motor encendido y se corta al apagarlo");
         Ok(())
     }
 

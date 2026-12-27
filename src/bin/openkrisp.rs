@@ -202,10 +202,6 @@ struct Pipeline {
     levels: Arc<Levels>,
 }
 
-struct RawMonitor {
-    process: Child,
-}
-
 #[derive(Default)]
 struct Engine {
     pipeline: Option<Pipeline>,
@@ -221,8 +217,6 @@ struct Engine {
     fx: FxConfig,
     fx_shared: Option<Arc<Mutex<Enhancement>>>,
     monitor: bool,
-    monitor_source: Option<String>,
-    raw_monitor: Option<RawMonitor>,
 }
 
 fn configure_child(cmd: &mut Command) {
@@ -1034,52 +1028,7 @@ impl Engine {
         }
     }
 
-    fn stop_raw_monitor(&mut self) {
-        if let Some(mut raw) = self.raw_monitor.take() {
-            let _ = raw.process.kill();
-            let _ = raw.process.wait();
-        }
-    }
-
-    fn start_raw_monitor(&mut self) -> Result<()> {
-        self.stop_raw_monitor();
-        // Escucha directa nativa de PipeWire (sin pw-cat -r | pump | pw-cat -p).
-        // Ese pipe en crudo hacia pw-cat -p rellenaba con ceros 1 de cada 4 bloques
-        // (25 % de glitches periodicos = sonido robotico), tanto en auriculares como
-        // en altavoces. pw-loopback enlaza el micro real con la salida por defecto
-        // dentro del grafo de PipeWire, sin retardo artificial ni cortes.
-        let mut cmd = Command::new("pw-loopback");
-        cmd.args(["-n", "openkrisp-monitor", "-c", "1", "-m", "MONO", "-l", "10"]);
-        if let Some(src) = self.monitor_source.as_deref() {
-            if !src.trim().is_empty() {
-                cmd.args(["-C", src]);
-            }
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_child(&mut cmd);
-        let process = cmd
-            .spawn()
-            .context("no se pudo iniciar el monitoreo directo (pw-loopback)")?;
-        self.raw_monitor = Some(RawMonitor { process });
-        Ok(())
-    }
-
-    fn sync_idle_monitor(&mut self) {
-        if self.pipeline.is_none() && self.monitor {
-            if self.raw_monitor.is_none() {
-                if let Err(e) = self.start_raw_monitor() {
-                    eprintln!("[openkrisp] no se pudo iniciar monitoreo directo: {e:#}");
-                }
-            }
-        } else {
-            self.stop_raw_monitor();
-        }
-    }
-
-    fn set_monitor(&mut self, enabled: bool, source: Option<String>) -> Result<()> {
-        self.monitor_source = source;
+    fn set_monitor(&mut self, enabled: bool, _source: Option<String>) -> Result<()> {
         if let Some(p) = self.pipeline.as_mut() {
             if enabled {
                 if p.monitor.is_none() {
@@ -1101,11 +1050,10 @@ impl Engine {
             }
             self.monitor = enabled;
         } else if enabled {
-            self.start_raw_monitor()?;
-            self.monitor = true;
+            // Con el motor apagado no se abre ningun audio de monitoreo directo.
+            bail!("enciende el microfono para escucharte");
         } else {
             self.monitor = false;
-            self.stop_raw_monitor();
         }
         Ok(())
     }
@@ -1133,7 +1081,6 @@ impl Engine {
                 let _ = t.join();
             }
         }
-        self.stop_raw_monitor();
         if let Some(mut lb) = self.loopback.take() {
             let _ = lb.kill();
             let _ = lb.wait();
@@ -1204,7 +1151,6 @@ impl Engine {
         let fx_shared = Arc::new(Mutex::new(Enhancement::new(&fx)));
         let monitor = monitor.unwrap_or(self.monitor);
         self.monitor = monitor;
-        self.monitor_source = source.clone();
 
         // Validar el motor antes de tocar el audio en vivo.
         let mut denoiser = None;
@@ -1373,10 +1319,10 @@ fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool
             ) {
                 Ok(()) => engine.status_reply(),
                 Err(e) => {
-                    engine.sync_idle_monitor();
+                    engine.monitor = false;
                     let mut r = Reply::error(format!("{e:#}"));
                     r.active = engine.pipeline.is_some();
-                    r.monitor = Some(engine.monitor);
+                    r.monitor = Some(false);
                     r
                 }
             }
@@ -1395,7 +1341,7 @@ fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool
         },
         Request::Stop => match engine.stop() {
             Ok(()) => {
-                engine.sync_idle_monitor();
+                engine.monitor = false;
                 engine.status_reply()
             }
             Err(e) => Reply::error(format!("{e:#}")),
@@ -1403,6 +1349,7 @@ fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool
         Request::Status => engine.status_reply(),
         Request::Quit => {
             let _ = engine.stop();
+            engine.monitor = false;
             quit = true;
             engine.status_reply()
         }

@@ -37,10 +37,10 @@ USO
 - El motor por defecto es DPDFNet8 48 kHz (~40 ms). DFN3 es una alternativa mas liviana
   (~10 ms). Puedes cambiar de motor o de microfono con el microfono encendido: la app
   reinicia el audio en caliente y se corta un momento mientras carga el motor nuevo.
-- "Escucharse" te devuelve por tu salida de audio real lo que se envia al microfono
-  virtual: con el micro encendido oyes la voz procesada y con el micro apagado oyes el
-  micro directo. Usa auriculares para evitar acople. Esta desactivado por defecto y se
-  puede cambiar en vivo.
+- "Escucharse" te devuelve por tu salida de audio real la voz procesada que se envia al
+  microfono virtual. Solo funciona con el microfono encendido: con el motor apagado no
+  se reproduce nada. Arranca apagado cada vez que abres la app y se corta solo al apagar
+  el microfono. Usa auriculares para evitar acople; se puede cambiar en vivo.
 - La pestana "Mejoras de voz" aplica los cambios en vivo: Ganancia (-12 a +50 dB, util con
   microfonos muy bajos), Cuerpo, Claridad, Aire, Compresion y Limitador. El boton "?"
   explica que hace cada uno y la latencia de cada motor.

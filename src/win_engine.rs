@@ -907,19 +907,12 @@ struct ActivePipeline {
     voice_count: usize,
 }
 
-struct RawMonitor {
-    _capture: Stream,
-    _output: Stream,
-}
-
 // ------------------------------------------------------------------ motor / IPC en proceso
 
 #[derive(Default)]
 struct WinEngine {
     active: Option<ActivePipeline>,
-    raw: Option<RawMonitor>,
     monitor: bool,
-    monitor_source: Option<String>,
     fx: FxConfig,
 }
 
@@ -996,31 +989,12 @@ impl WinEngine {
         }
     }
 
-    fn stop_raw_monitor(&mut self) {
-        self.raw.take();
-    }
-
     fn stop_all(&mut self) {
         self.stop_pipeline();
-        self.stop_raw_monitor();
+        self.monitor = false;
     }
 
-    fn start_raw_monitor(&mut self, source: Option<String>) -> Result<()> {
-        self.stop_raw_monitor();
-        let host = default_host();
-        let in_dev = select_input_device(&host, source.as_deref())?;
-        let out_dev = select_default_output(&host)?;
-        let queue = AudioQueue::new(OUT_SR as usize * 2);
-        let output = build_output_stream(&out_dev, queue.clone())?;
-        let capture = build_capture_stream(&in_dev, queue)?;
-        self.raw = Some(RawMonitor {
-            _capture: capture,
-            _output: output,
-        });
-        Ok(())
-    }
-
-    fn set_monitor(&mut self, enabled: bool, source: Option<String>) -> Result<()> {
+    fn set_monitor(&mut self, enabled: bool, _source: Option<String>) -> Result<()> {
         if self.active.is_some() {
             let (queue, monitor_enabled) = {
                 let p = self.active.as_ref().unwrap();
@@ -1050,16 +1024,13 @@ impl WinEngine {
                 }
                 self.monitor = false;
             }
-            self.monitor_source = source;
             Ok(())
         } else if enabled {
-            self.monitor_source = source.clone();
-            self.start_raw_monitor(source)?;
-            self.monitor = true;
-            Ok(())
+            // Sin el motor encendido no se abre ningun audio: nada de monitoreo directo
+            // micro -> salida, que provocaba acople y eco aunque el motor estuviera apagado.
+            bail!("enciende el micrófono para escucharte");
         } else {
             self.monitor = false;
-            self.stop_raw_monitor();
             Ok(())
         }
     }
@@ -1144,8 +1115,7 @@ impl WinEngine {
 
         self.stop_all();
         self.fx = fx.clone();
-        self.monitor = monitor;
-        self.monitor_source = source.clone();
+        self.monitor = false;
 
         let res = resolve_resources(&engine, &model)?;
         let host = default_host();
@@ -1271,6 +1241,7 @@ impl WinEngine {
             None
         };
 
+        let monitor_on = monitor_stream.is_some();
         self.active = Some(ActivePipeline {
             _capture_stream: capture_stream,
             _output_stream: output_stream,
@@ -1289,6 +1260,7 @@ impl WinEngine {
             voice_mode: voice_mode.clone(),
             voice_count: voice.len(),
         });
+        self.monitor = monitor_on;
         Ok(())
     }
 
@@ -1300,14 +1272,7 @@ impl WinEngine {
                 Err(e) => self.error_reply(format!("{e:#}")),
             },
             "stop" => {
-                self.stop_pipeline();
-                self.stop_raw_monitor();
-                if self.monitor {
-                    let src = self.monitor_source.clone();
-                    if let Err(e) = self.start_raw_monitor(src) {
-                        eprintln!("[purrfectmic-win] monitoreo directo: {e:#}");
-                    }
-                }
+                self.stop_all();
                 self.status_reply()
             }
             "set_fx" => {
