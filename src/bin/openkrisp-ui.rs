@@ -205,7 +205,6 @@ struct Reply {
     level_out: Option<f32>,
     #[allow(dead_code)]
     fx: Option<FxConfig>,
-    #[allow(dead_code)]
     monitor: Option<bool>,
     message: Option<String>,
 }
@@ -1487,14 +1486,9 @@ fn main() {
         actions.on_monitor_changed(move |enabled| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let s = ui.global::<State>();
-            // Solo se puede escuchar la voz procesada con el motor encendido. Con el motor
-            // apagado no se abre ningun audio (antes se hacia un bucle micro -> salida que
-            // se acoplaba y se oia a si mismo).
-            if enabled && !s.get_active() {
-                s.set_monitor_enabled(false);
-                set_toast(&ui, &deadline, "Enciende el micrófono para escucharte", false);
-                return;
-            }
+            // "Escucharse" se puede activar siempre: con el motor encendido se oye la voz
+            // procesada y con el motor apagado se oye el micro crudo (lo mismo que recibe
+            // el adaptador virtual). Por eso conviene usar auriculares.
             let source = s.get_source_id().to_string();
             let _ = cmd_tx.send(Cmd::SetMonitor {
                 enabled,
@@ -1750,6 +1744,9 @@ fn main() {
                         match res {
                             Ok(reply) => {
                                 s.set_active(true);
+                                if let Some(m) = reply.monitor {
+                                    s.set_monitor_enabled(m);
+                                }
                                 if let Some(e) = &reply.engine {
                                     sync_engine_state(&s, e.as_str());
                                 }
@@ -1768,9 +1765,15 @@ fn main() {
                         busy.store(false, Ordering::Relaxed);
                         s.set_busy(false);
                         match res {
-                            Ok(_) => {
+                            Ok(reply) => {
                                 s.set_active(false);
-                                s.set_monitor_enabled(false);
+                                // Al apagar el motor, "Escucharse" sigue activo si lo estaba:
+                                // pasa a monitorear el micro crudo.
+                                if let Some(m) = reply.monitor {
+                                    s.set_monitor_enabled(m);
+                                } else {
+                                    s.set_monitor_enabled(false);
+                                }
                                 s.set_level_in(0.0);
                                 s.set_level_out(0.0);
                             }

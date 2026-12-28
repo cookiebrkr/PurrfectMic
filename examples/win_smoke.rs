@@ -364,8 +364,9 @@ mod imp {
         Ok(())
     }
 
-    /// "Escucharse" solo funciona con el motor encendido: con el motor apagado no se abre
-    /// ningun audio (ni al arrancar la app), y al apagar el motor el monitoreo se corta.
+    /// "Escucharse" funciona con y sin el motor encendido: con el motor activo se oye la
+    /// voz procesada y con el motor apagado se oye el micro crudo. Al apagar el motor el
+    /// monitoreo sigue activo (pasa al micro crudo).
     fn monitor_test() -> Result<(), String> {
         let call = |req: serde_json::Value, secs: u64| -> Result<serde_json::Value, String> {
             win_engine::handle_request(req, Duration::from_secs(secs))
@@ -375,14 +376,22 @@ mod imp {
             v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
         };
 
-        // 1) Con el motor apagado, activar Escucharse se rechaza y el estado queda apagado.
+        // 1) Con el motor apagado, activar y apagar Escucharse (micro crudo -> salida real).
         let idle = call(
             serde_json::json!({"cmd": "set_monitor", "enabled": true}),
             10,
         )?;
         println!("[monitor] encender con motor apagado -> {idle}");
-        if flag(&idle, "ok") || flag(&idle, "monitor") {
-            return Err("Escucharse no debe activarse con el motor apagado".into());
+        if !flag(&idle, "ok") || !flag(&idle, "monitor") {
+            return Err("Escucharse debe activarse tambien con el motor apagado".into());
+        }
+        let idle_off = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": false}),
+            10,
+        )?;
+        println!("[monitor] apagar con motor apagado -> ok={:?} monitor={:?}", idle_off.get("ok"), idle_off.get("monitor"));
+        if !flag(&idle_off, "ok") || flag(&idle_off, "monitor") {
+            return Err("Escucharse no se apago con el motor apagado".into());
         }
 
         // 2) Con el motor encendido (entrada virtual, como en e2e), se activa y se apaga en vivo.
@@ -425,27 +434,34 @@ mod imp {
             return Err("Escucharse no se apago en vivo".into());
         }
 
-        // 3) Activar Escucharse y apagar el motor: el monitoreo debe cortarse solo.
+        // 3) Activar Escucharse y apagar el motor: sigue activo (ahora micro crudo).
         let _ = call(
             serde_json::json!({"cmd": "set_monitor", "enabled": true}),
             10,
         )?;
         let stop = call(serde_json::json!({"cmd": "stop"}), 10)?;
         println!("[monitor] stop con Escucharse activo -> {stop}");
-        if flag(&stop, "active") || flag(&stop, "monitor") {
-            return Err("apagar el motor dejo Escucharse encendido".into());
+        if flag(&stop, "active") || !flag(&stop, "monitor") {
+            return Err("al apagar el motor Escucharse debe seguir activo con el micro crudo".into());
         }
-        let after = call(
+        let after_off = call(
+            serde_json::json!({"cmd": "set_monitor", "enabled": false}),
+            10,
+        )?;
+        if !flag(&after_off, "ok") || flag(&after_off, "monitor") {
+            return Err("no se pudo apagar Escucharse tras apagar el motor".into());
+        }
+        let after_on = call(
             serde_json::json!({"cmd": "set_monitor", "enabled": true}),
             10,
         )?;
-        println!("[monitor] encender tras apagar el motor -> {after}");
-        if flag(&after, "ok") || flag(&after, "monitor") {
-            return Err("Escucharse volvio a activarse con el motor apagado".into());
+        println!("[monitor] reactivar con motor apagado -> ok={:?} monitor={:?}", after_on.get("ok"), after_on.get("monitor"));
+        if !flag(&after_on, "ok") || !flag(&after_on, "monitor") {
+            return Err("Escucharse no se pudo reactivar con el motor apagado".into());
         }
 
         let _ = call(serde_json::json!({"cmd": "quit"}), 10);
-        println!("[monitor] OK: Escucharse solo funciona con el motor encendido y se corta al apagarlo");
+        println!("[monitor] OK: Escucharse funciona con y sin el motor encendido");
         Ok(())
     }
 

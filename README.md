@@ -37,7 +37,7 @@ La interfaz tiene:
 - Selector de motor (DPDFNet8 o DFN3) y de micrófono. En Windows hay un interruptor "Modo GPU" a la derecha de MOTOR que, con DPDFNet8, alterna entre GPU (DirectML, activado por defecto) y CPU. El modo GPU usa DirectML 1.15.4, que va incluido con la app (requiere Windows 10 1903+ / Windows 11 y una placa compatible con DirectX 12), y libera CPU; la velocidad frente a CPU depende de la placa. Si no hay GPU/DirectML disponible, el modo GPU avisa con un error y puedes apagar el interruptor para usar CPU. Motor, modo y micrófono se pueden cambiar con el micrófono encendido: la app reinicia el audio por dentro y hay una pausa breve mientras carga el motor nuevo.
 - Selector de micrófono: la barra muestra "Predeterminado" y los micrófonos favoritos, con un botón "+" que abre una ventana flotante con todos los micros disponibles y su nombre completo (si dos se llaman igual, aparecen numerados). La estrella marca un micro como favorito: queda fijo en la barra y la app lo usa. Los favoritos se guardan en `ui.json`.
 - Con el motor apagado, el adaptador virtual sigue recibiendo el micrófono crudo (sin procesar ni mejoras), para que las demás apps puedan seguir usando "PurrfectMic Mic" como si fuera el micro del sistema. Al encender el motor recibe la voz procesada.
-- Interruptor "Escucharse": devuelve por tu salida de audio real la voz procesada que se envía al micrófono virtual. Solo funciona con el micro encendido: con el motor apagado no se abre ningún audio de monitoreo, y al abrir la app siempre empieza apagado. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
+- Interruptor "Escucharse": devuelve por tu salida de audio real lo que se envía al micrófono virtual. Con el micro encendido se oye la voz procesada (DPDFNet + Mejoras de voz) y con el micro apagado se oye el micrófono crudo. Funciona con el motor encendido o apagado, al abrir la app siempre empieza apagado y, si lo apagas con el motor encendido, sigue activo pasando al micro crudo. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
 - Pestaña "Mejoras de voz", con cambios en vivo: Ganancia (-12 a +50 dB), Cuerpo (~180 Hz, ±6 dB), Claridad (~3,2 kHz, ±6 dB), Aire (~8,5 kHz, ±6 dB), Compresión (0 a 100 %, hasta 4:1 con umbral en -18 dB), Limitador a -1 dBFS y Restablecer. La ganancia alta sirve para micrófonos muy bajos; el limitador evita que la salida sature.
 - Botón "?" en la cabecera: abre una tarjeta con la latencia de cada motor y qué hace cada control de Mejoras.
 - Icono de actualización en la esquina inferior derecha.
@@ -132,7 +132,7 @@ El motor `dpdf` es el de por defecto (`dpdfnet8_48khz_hr` o `dpdfnet2_48khz_hr`)
 
 El pipeline es `pw-cat -r` (micro real) → DPDFNet8 en Rust → `pw-cat -p` → sink de `pw-loopback` → `PurrfectMic Mic`.
 
-El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa. El monitoreo de "Escucharse" solo se hace con el motor encendido; con el micro apagado no se abre audio.
+El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa. En Linux el monitoreo de "Escucharse" solo se hace con el motor encendido; con el micro apagado no se abre audio.
 
 ### Filtro de voz (experimental)
 
@@ -153,7 +153,7 @@ La interfaz está en `ui/openkrisp.slint` y `src/bin/openkrisp-ui.rs` (Slint 1.1
 
 Los cambios de Mejoras se aplican en vivo con `set_fx`. En Linux, el motor y el micrófono solo se pueden cambiar con el micro apagado; en Windows se cambian en vivo.
 
-"Escucharse" está en la fila del micrófono y solo funciona con el micro encendido: se oye la salida procesada (DPDFNet + Mejoras + filtro de voz). Si el motor está apagado, el interruptor no se activa y no se abre ningún audio; al abrir la app siempre empieza apagado y al apagar el micro el monitoreo se corta solo. El daemon lo controla con `set_monitor`. Conviene usar auriculares para evitar el acople.
+"Escucharse" está en la fila del micrófono. En Linux solo funciona con el micro encendido: se oye la salida procesada (DPDFNet + Mejoras + filtro de voz) y, si el motor está apagado, el interruptor no se activa ni se abre ningún audio. En Windows funciona también con el motor apagado (se oye el micro crudo) y sigue activo al apagar el micro. Al abrir la app siempre empieza apagado. El daemon lo controla con `set_monitor`. Conviene usar auriculares para evitar el acople.
 
 La configuración de la interfaz está en `~/.config/openkrisp/ui.json` y las muestras grabadas en `~/.config/openkrisp/samples/`.
 

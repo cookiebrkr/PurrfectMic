@@ -144,13 +144,28 @@ impl AudioQueue {
             q.clear();
         }
     }
+    fn len(&self) -> usize {
+        self.buf.lock().map(|q| q.len()).unwrap_or(0)
+    }
 }
 
-// ------------------------------------------------------------------ resampleo lineal continuo
+// ------------------------------------------------------------------ resampleo continuo
 
+/// Interpolación cúbica de Catmull-Rom entre y1 (t=0) e y2 (t=1).
+#[inline]
+fn cubic_interp(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+    let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let a2 = -0.5 * y0 + 0.5 * y2;
+    ((a0 * t + a1) * t + a2) * t + y1
+}
+
+/// Resampleo continuo con interpolación cúbica. La relación `ratio` (muestras de
+/// entrada por muestra de salida) se puede ajustar en caliente para compensar la
+/// deriva de reloj entre dos dispositivos (p. ej. el micro y la salida real).
 struct MonoResampler {
-    src: u32,
-    dst: u32,
+    ratio: f64,
+    passthrough: bool,
     buf: Vec<f32>,
     pos: f64,
 }
@@ -158,35 +173,43 @@ struct MonoResampler {
 impl MonoResampler {
     fn new(src: u32, dst: u32) -> Self {
         Self {
-            src,
-            dst,
+            ratio: src as f64 / dst as f64,
+            passthrough: src == dst,
             buf: Vec::with_capacity(4096),
             pos: 0.0,
         }
+    }
+    fn set_ratio(&mut self, ratio: f64) {
+        self.ratio = ratio.clamp(0.25, 4.0);
+        self.passthrough = false;
+    }
+    fn buffered(&self) -> usize {
+        self.buf.len()
     }
     fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if input.is_empty() {
             return;
         }
-        if self.src == self.dst {
+        if self.passthrough {
             out.extend_from_slice(input);
             return;
         }
         self.buf.extend_from_slice(input);
-        let ratio = self.src as f64 / self.dst as f64;
+        let len = self.buf.len();
         let mut pos = self.pos;
-        loop {
+        // Hacen falta 4 puntos (i-1, i, i+1, i+2) para interpolar en `pos`.
+        while pos + 2.0 < len as f64 {
             let i = pos.floor() as usize;
-            if i + 1 >= self.buf.len() {
-                break;
-            }
-            let frac = (pos - i as f64) as f32;
-            let a = self.buf[i];
-            let b = self.buf[i + 1];
-            out.push(a + (b - a) * frac);
-            pos += ratio;
+            let t = (pos - i as f64) as f32;
+            let y0 = if i > 0 { self.buf[i - 1] } else { self.buf[0] };
+            let y1 = self.buf[i];
+            let y2 = self.buf[i + 1];
+            let y3 = self.buf[i + 2];
+            out.push(cubic_interp(y0, y1, y2, y3, t));
+            pos += self.ratio;
         }
-        let drop_n = (pos.floor() as usize).min(self.buf.len());
+        // Conservar una muestra anterior a `pos` como historial para la próxima llamada.
+        let drop_n = (pos.floor() as usize).saturating_sub(1).min(len);
         if drop_n > 0 {
             self.buf.drain(..drop_n);
             pos -= drop_n as f64;
@@ -358,6 +381,7 @@ fn build_input_typed<T: SampleToF32>(
     device: &Device,
     config: StreamConfig,
     queue: AudioQueue,
+    monitor: Option<(AudioQueue, Arc<AtomicBool>)>,
     channels: usize,
     src_rate: u32,
 ) -> Result<Stream> {
@@ -382,6 +406,12 @@ fn build_input_typed<T: SampleToF32>(
                 out.clear();
                 resampler.process(&mono, &mut out);
                 queue.push(&out);
+                // Copia opcional para "Escucharse" (solo en el paso directo del micro).
+                if let Some((monitor_queue, monitor_enabled)) = &monitor {
+                    if monitor_enabled.load(Ordering::Relaxed) {
+                        monitor_queue.push(&out);
+                    }
+                }
             },
             |e| eprintln!("[purrfectmic-win] error de captura: {e}"),
             None,
@@ -390,7 +420,11 @@ fn build_input_typed<T: SampleToF32>(
     Ok(stream)
 }
 
-fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
+fn build_capture_stream_with_monitor(
+    device: &Device,
+    queue: AudioQueue,
+    monitor: Option<(AudioQueue, Arc<AtomicBool>)>,
+) -> Result<Stream> {
     let cfg = device
         .default_input_config()
         .map_err(|e| anyhow!("no se pudo leer la configuración del micrófono: {e}"))?;
@@ -404,11 +438,11 @@ fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
     let channels = cfg.channels() as usize;
     let config: StreamConfig = cfg.config();
     let stream = match format {
-        SampleFormat::F32 => build_input_typed::<f32>(device, config, queue, channels, rate)?,
-        SampleFormat::F64 => build_input_typed::<f64>(device, config, queue, channels, rate)?,
-        SampleFormat::I16 => build_input_typed::<i16>(device, config, queue, channels, rate)?,
-        SampleFormat::I32 => build_input_typed::<i32>(device, config, queue, channels, rate)?,
-        SampleFormat::U16 => build_input_typed::<u16>(device, config, queue, channels, rate)?,
+        SampleFormat::F32 => build_input_typed::<f32>(device, config, queue, monitor, channels, rate)?,
+        SampleFormat::F64 => build_input_typed::<f64>(device, config, queue, monitor, channels, rate)?,
+        SampleFormat::I16 => build_input_typed::<i16>(device, config, queue, monitor, channels, rate)?,
+        SampleFormat::I32 => build_input_typed::<i32>(device, config, queue, monitor, channels, rate)?,
+        SampleFormat::U16 => build_input_typed::<u16>(device, config, queue, monitor, channels, rate)?,
         other => bail!("formato de captura no soportado: {other:?}"),
     };
     stream
@@ -417,6 +451,16 @@ fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
     Ok(stream)
 }
 
+fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
+    build_capture_stream_with_monitor(device, queue, None)
+}
+
+/// Alimenta el callback del dispositivo de salida con muestras mono a 48 kHz.
+///
+/// Antes de empezar a sonar espera a tener un colchón (~30 ms) para no quedarse sin
+/// datos por el jitter de los callbacks. Si el reloj del dispositivo de salida no es
+/// exactamente igual al del micro, ajusta muy suavemente la relación del resampler
+/// para que el colchón ni se vacíe (cortes) ni crezca sin límite.
 struct OutFeeder {
     queue: AudioQueue,
     channels: usize,
@@ -424,41 +468,110 @@ struct OutFeeder {
     pending: VecDeque<f32>,
     scratch_in: Vec<f32>,
     scratch_out: Vec<f32>,
-    out_rate: u32,
+    base_ratio: f64,
+    corr: f64,
+    prefill: usize,
+    primed: bool,
 }
 
 impl OutFeeder {
+    /// Tamaño del bloque que se saca de la cola (10 ms a 48 kHz).
+    const CHUNK: usize = 480;
+
     fn new(queue: AudioQueue, channels: usize, out_rate: u32) -> Self {
+        let base_ratio = OUT_SR as f64 / out_rate as f64;
+        let mut resampler = MonoResampler::new(OUT_SR, out_rate);
+        resampler.set_ratio(base_ratio);
         Self {
             queue,
-            channels,
-            resampler: MonoResampler::new(OUT_SR, out_rate),
+            channels: channels.max(1),
+            resampler,
             pending: VecDeque::with_capacity(8192),
             scratch_in: Vec::with_capacity(2048),
-            scratch_out: Vec::with_capacity(4096),
-            out_rate,
+            scratch_out: Vec::with_capacity(2048),
+            base_ratio,
+            corr: 0.0,
+            prefill: (OUT_SR as usize / 1000) * 30,
+            primed: false,
         }
     }
+
+    /// Nivel del colchón expresado en muestras de entrada (48 kHz).
+    fn buffered_source(&self) -> usize {
+        self.queue.len()
+            + self.resampler.buffered()
+            + (self.pending.len() as f64 * self.base_ratio) as usize
+    }
+
+    /// Saca un bloque de la cola, lo resamplea y lo agrega a `pending`.
+    /// Devuelve false si la cola está vacía.
+    fn pull_chunk(&mut self, target: usize) -> bool {
+        self.scratch_in.clear();
+        let got = self.queue.drain_up_to(Self::CHUNK, &mut self.scratch_in);
+        if got == 0 {
+            return false;
+        }
+        // Control suave de deriva: el nivel del colchón es la integral de la diferencia
+        // de relojes entre el micro y la salida. Si está por encima del objetivo se
+        // consume un poco más rápido (ratio mayor) y si está por debajo, más lento.
+        let level = self.buffered_source() as f64;
+        let err = (level - target as f64) / target.max(1) as f64;
+        let desired = (err * 0.004).clamp(-0.004, 0.004);
+        self.corr += (desired - self.corr) * 0.1;
+        self.resampler
+            .set_ratio(self.base_ratio * (1.0 + self.corr));
+        self.scratch_out.clear();
+        self.resampler.process(&self.scratch_in, &mut self.scratch_out);
+        self.pending.extend(self.scratch_out.iter().copied());
+        true
+    }
+
+    fn write_silence<T: F32ToSample>(&self, data: &mut [T]) {
+        for x in data.iter_mut() {
+            *x = T::from_f32(0.0);
+        }
+    }
+
     fn fill<T: F32ToSample>(&mut self, data: &mut [T]) {
         let frames = data.len() / self.channels;
-        if self.pending.len() < frames {
-            if self.out_rate == OUT_SR {
-                self.scratch_in.clear();
-                self.queue.drain_up_to(frames, &mut self.scratch_in);
-                self.pending.extend(self.scratch_in.iter().copied());
-            }
+        if frames == 0 {
+            return;
+        }
+        let target = self.prefill;
+        if !self.primed {
+            // Esperar a tener el colchón completo antes de empezar a sonar.
             let mut guard = 0;
-            while self.pending.len() < frames && guard < 8 {
+            while (self.buffered_source() + 4 < target || self.pending.len() < frames)
+                && guard < 64
+            {
                 guard += 1;
-                self.scratch_in.clear();
-                let got = self.queue.drain_up_to(2048, &mut self.scratch_in);
-                if got == 0 {
+                if !self.pull_chunk(target) {
                     break;
                 }
-                self.scratch_out.clear();
-                self.resampler.process(&self.scratch_in, &mut self.scratch_out);
-                self.pending.extend(self.scratch_out.iter().copied());
             }
+            if self.buffered_source() + 4 < target || self.pending.len() < frames {
+                self.write_silence(data);
+                return;
+            }
+            self.primed = true;
+        } else {
+            // Mantener el colchón en el objetivo.
+            let mut guard = 0;
+            while (self.buffered_source() + 4 < target || self.pending.len() < frames)
+                && guard < 64
+            {
+                guard += 1;
+                if !self.pull_chunk(target) {
+                    break;
+                }
+            }
+        }
+        if self.pending.len() < frames {
+            // Underrun: silencio breve y se vuelve a llenar el colchón antes de sonar de
+            // nuevo (evita chasquidos por huecos a mitad de un bloque).
+            self.primed = false;
+            self.write_silence(data);
+            return;
         }
         for frame in 0..frames {
             let s = self.pending.pop_front().unwrap_or(0.0);
@@ -917,10 +1030,14 @@ struct ActivePipeline {
 }
 
 /// Paso directo del micro real al adaptador virtual cuando el motor esta apagado:
-/// "PurrfectMic Mic" sigue recibiendo el micro crudo para el resto de apps.
+/// "PurrfectMic Mic" sigue recibiendo el micro crudo para el resto de apps. Si
+/// "Escucharse" esta activo, la misma captura cruda se envia a la salida real.
 struct RawPass {
     _capture: Stream,
     _output: Stream,
+    monitor_stream: Option<Stream>,
+    monitor_queue: AudioQueue,
+    monitor_enabled: Arc<AtomicBool>,
 }
 
 // ------------------------------------------------------------------ motor / IPC en proceso
@@ -1032,13 +1149,56 @@ impl WinEngine {
         };
         let out_dev = select_virtual_output(&host)?;
         let queue = AudioQueue::new(OUT_SR as usize * 2);
+        let monitor_queue = AudioQueue::new(OUT_SR as usize * 2);
+        let monitor_enabled = Arc::new(AtomicBool::new(false));
         let output = build_output_stream(&out_dev, queue.clone())?;
-        let capture = build_capture_stream(&in_dev, queue)?;
+        let capture = build_capture_stream_with_monitor(
+            &in_dev,
+            queue,
+            Some((monitor_queue.clone(), monitor_enabled.clone())),
+        )?;
         self.passthrough = Some(RawPass {
             _capture: capture,
             _output: output,
+            monitor_stream: None,
+            monitor_queue,
+            monitor_enabled,
         });
+        // Si "Escucharse" estaba activo, seguir escuchando el micro crudo.
+        if self.monitor {
+            if let Err(e) = self.enable_passthrough_monitor() {
+                eprintln!("[purrfectmic-win] monitoreo directo: {e:#}");
+                self.monitor = false;
+            }
+        }
         Ok(())
+    }
+
+    /// Abre la salida real para "Escucharse" en el paso directo (motor apagado).
+    fn enable_passthrough_monitor(&mut self) -> Result<()> {
+        let host = default_host();
+        let dev = select_default_output(&host)?;
+        let Some(p) = self.passthrough.as_mut() else {
+            bail!("no hay paso directo activo");
+        };
+        if p.monitor_stream.is_none() {
+            p.monitor_queue.clear();
+            let stream = build_output_stream(&dev, p.monitor_queue.clone())?;
+            p.monitor_stream = Some(stream);
+        }
+        p.monitor_queue.clear();
+        p.monitor_enabled.store(true, Ordering::SeqCst);
+        self.monitor = true;
+        Ok(())
+    }
+
+    fn disable_passthrough_monitor(&mut self) {
+        if let Some(p) = self.passthrough.as_mut() {
+            p.monitor_enabled.store(false, Ordering::SeqCst);
+            p.monitor_queue.clear();
+            p.monitor_stream.take();
+        }
+        self.monitor = false;
     }
 
     /// Con el motor apagado, deja el micro crudo pasando al adaptador virtual.
@@ -1063,21 +1223,19 @@ impl WinEngine {
     fn stop_all(&mut self) {
         self.stop_pipeline();
         self.stop_passthrough();
-        self.monitor = false;
     }
 
     fn set_monitor(&mut self, enabled: bool, _source: Option<String>) -> Result<()> {
         if self.active.is_some() {
-            let (queue, monitor_enabled) = {
+            let (queue, monitor_enabled, need_stream) = {
                 let p = self.active.as_ref().unwrap();
-                (p.monitor_queue.clone(), p.monitor_enabled.clone())
+                (
+                    p.monitor_queue.clone(),
+                    p.monitor_enabled.clone(),
+                    p.monitor_stream.is_none(),
+                )
             };
             if enabled {
-                let need_stream = self
-                    .active
-                    .as_ref()
-                    .map(|p| p.monitor_stream.is_none())
-                    .unwrap_or(false);
                 if need_stream {
                     let host = default_host();
                     let dev = select_default_output(&host)?;
@@ -1098,11 +1256,16 @@ impl WinEngine {
             }
             Ok(())
         } else if enabled {
-            // Sin el motor encendido no se abre ningun audio: nada de monitoreo directo
-            // micro -> salida, que provocaba acople y eco aunque el motor estuviera apagado.
-            bail!("enciende el micrófono para escucharte");
+            // Con el motor apagado se monitorea el micro crudo (lo mismo que recibe el
+            // adaptador virtual). Conviene usar auriculares para evitar acople.
+            self.ensure_passthrough()?;
+            if let Err(e) = self.enable_passthrough_monitor() {
+                self.monitor = false;
+                return Err(e);
+            }
+            Ok(())
         } else {
-            self.monitor = false;
+            self.disable_passthrough_monitor();
             Ok(())
         }
     }
@@ -1188,7 +1351,8 @@ impl WinEngine {
         self.source = source.clone();
         self.stop_all();
         self.fx = fx.clone();
-        self.monitor = false;
+        // Estado deseado de "Escucharse" durante el arranque; al final queda el real.
+        self.monitor = monitor;
 
         let res = resolve_resources(&engine, &model)?;
         let host = default_host();
@@ -1351,7 +1515,9 @@ impl WinEngine {
             "start" => match self.start(req) {
                 Ok(()) => self.status_reply(),
                 Err(e) => {
-                    // Aunque el motor falle al arrancar, el adaptador sigue pasando el micro crudo.
+                    // Aunque el motor falle al arrancar, el adaptador sigue pasando el micro
+                    // crudo. "Escucharse" se apaga (la UI tambien lo apaga al recibir el error).
+                    self.monitor = false;
                     if let Err(pe) = self.ensure_passthrough() {
                         eprintln!("[purrfectmic-win] paso directo: {pe:#}");
                     }
@@ -1359,9 +1525,12 @@ impl WinEngine {
                 }
             },
             "stop" => {
-                self.stop_all();
+                // Al apagar el motor se mantiene "Escucharse" si estaba activo: ahora se
+                // monitorea el micro crudo a traves del paso directo.
+                self.stop_pipeline();
                 if let Err(e) = self.ensure_passthrough() {
                     eprintln!("[purrfectmic-win] paso directo: {e:#}");
+                    self.monitor = false;
                 }
                 self.status_reply()
             }
@@ -1451,4 +1620,86 @@ pub fn record_sample(device: Option<&str>, path: &Path) -> Result<()> {
     }
     w.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_44100_sigue_una_senoide() {
+        let mut r = MonoResampler::new(48_000, 44_100);
+        let f = 440.0f32;
+        let input: Vec<f32> = (0..48_000)
+            .map(|n| (2.0 * std::f32::consts::PI * f * n as f32 / 48_000.0).sin())
+            .collect();
+        let mut out = Vec::new();
+        for chunk in input.chunks(480) {
+            r.process(chunk, &mut out);
+        }
+        assert!(out.len() > 43_000, "salida corta: {}", out.len());
+        let mut err = 0.0f64;
+        let mut sig = 0.0f64;
+        for (i, &y) in out.iter().enumerate().skip(200).take(40_000) {
+            let ideal =
+                (2.0 * std::f64::consts::PI * f as f64 * i as f64 / 44_100.0).sin() as f32;
+            let d = (y - ideal) as f64;
+            err += d * d;
+            sig += (ideal as f64) * (ideal as f64);
+        }
+        let rel = (err / sig).sqrt();
+        assert!(rel < 0.01, "error relativo alto: {rel}");
+    }
+
+    #[test]
+    fn out_feeder_mantiene_colchon_con_jitter_y_deriva() {
+        // Productor: 480 muestras cada 10 ms (48 kHz). Consumidor: bloques de 480 frames
+        // con jitter y, en algunos casos, reloj 500 ppm mas rapido o mas lento.
+        for &(ppm, jitter) in &[
+            (0.0f64, 0.0f64),
+            (0.0, 0.0015),
+            (500.0, 0.0015),
+            (-500.0, 0.0015),
+        ] {
+            let q = AudioQueue::new(OUT_SR as usize * 2);
+            let mut feeder = OutFeeder::new(q.clone(), 2, 48_000);
+            let period = 10.0 * (1.0 - ppm * 1e-6);
+            let mut block = vec![0.0f32; 480 * 2];
+            let mut produced = 0.0f64;
+            let mut t_cons = 0.0f64;
+            let mut t_prod_next = 0.0f64;
+            let mut phase = 0usize;
+            let mut silencios = 0;
+            let mut total = 0;
+            while t_cons < 20_000.0 {
+                while t_prod_next <= t_cons {
+                    let chunk: Vec<f32> = (0..480)
+                        .map(|k| ((produced + k as f64) as f32 * 0.05).sin())
+                        .collect();
+                    produced += 480.0;
+                    q.push(&chunk);
+                    t_prod_next += 10.0;
+                }
+                feeder.fill(&mut block);
+                total += 1;
+                if t_cons > 500.0 && block.iter().all(|&x| x == 0.0) {
+                    silencios += 1;
+                }
+                phase += 1;
+                let j = if jitter == 0.0 {
+                    0.0
+                } else if phase % 2 == 0 {
+                    jitter
+                } else {
+                    -jitter
+                };
+                t_cons += period * (1.0 + j);
+            }
+            assert_eq!(
+                silencios, 0,
+                "ppm={ppm} jitter={jitter}: {silencios}/{total} bloques en silencio"
+            );
+            assert!(feeder.primed, "ppm={ppm} jitter={jitter}: quedo sin primar");
+        }
+    }
 }
