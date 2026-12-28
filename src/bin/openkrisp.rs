@@ -116,6 +116,10 @@ enum Request {
         enabled: bool,
         source: Option<String>,
     },
+    #[serde(rename = "set_source")]
+    SetSource {
+        source: Option<String>,
+    },
     Stop,
     Status,
     Quit,
@@ -217,6 +221,12 @@ struct Engine {
     fx: FxConfig,
     fx_shared: Option<Arc<Mutex<Enhancement>>>,
     monitor: bool,
+    /// La UI pidio mantener el micro virtual con paso directo del micro crudo.
+    passthrough_requested: bool,
+    raw_pass: Option<Child>,
+    raw_monitor: Option<Child>,
+    raw_source: Option<String>,
+    default_is_virtual: bool,
 }
 
 fn configure_child(cmd: &mut Command) {
@@ -253,6 +263,94 @@ fn spawn_loopback() -> Result<Child> {
     .stderr(Stdio::null());
     configure_child(&mut cmd);
     cmd.spawn().context("no se pudo ejecutar pw-loopback")
+}
+
+fn kill_child(slot: &mut Option<Child>) {
+    if let Some(mut child) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Paso directo del micro real al sink del micro virtual (motor apagado).
+/// Enlaza el microfono con `purrfectmic_sink` dentro de PipeWire, sin pasar por Rust.
+fn spawn_raw_passthrough(source: Option<&str>) -> Result<Child> {
+    let mut cmd = Command::new("pw-loopback");
+    cmd.args([
+        "-n",
+        "openkrisp-rawpass",
+        "-c",
+        "1",
+        "-m",
+        "MONO",
+        "-l",
+        "10",
+    ]);
+    if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-C", src]);
+    }
+    cmd.args(["-P", SINK_NAME]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_child(&mut cmd);
+    cmd.spawn().context("no se pudo iniciar el paso directo del micro")
+}
+
+/// Monitoreo directo (Escucharse con el motor apagado): micro real -> salida por defecto.
+fn spawn_raw_monitor(source: Option<&str>) -> Result<Child> {
+    let mut cmd = Command::new("pw-loopback");
+    cmd.args([
+        "-n",
+        "openkrisp-monitor",
+        "-c",
+        "1",
+        "-m",
+        "MONO",
+        "-l",
+        "10",
+    ]);
+    if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-C", src]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_child(&mut cmd);
+    cmd.spawn().context("no se pudo iniciar el monitoreo directo")
+}
+
+fn source_ids_from_status(status: &str) -> Vec<u32> {
+    let mut in_sources = false;
+    let mut ids = Vec::new();
+    for line in status.lines() {
+        if line.contains("Sources:") {
+            in_sources = true;
+            continue;
+        }
+        if in_sources
+            && (line.contains("Filters:")
+                || line.contains("Streams:")
+                || line.contains("Devices:")
+                || line.contains("Sinks:")
+                || line.contains("Video"))
+        {
+            break;
+        }
+        if !in_sources {
+            continue;
+        }
+        let cleaned = line.replace('│', " ");
+        for tok in cleaned.split_whitespace() {
+            if let Some(num) = tok.strip_suffix('.') {
+                if let Ok(id) = num.parse::<u32>() {
+                    ids.push(id);
+                    break;
+                }
+            }
+        }
+    }
+    ids
 }
 
 fn pump_audio(
@@ -964,7 +1062,7 @@ fn parse_default_source(status: &str) -> Option<u32> {
                 || line.contains("Sinks:")
                 || line.contains("Video"))
         {
-            in_sources = false;
+            break;
         }
         if in_sources && line.contains('*') {
             if let Some(id) = extract_id(line) {
@@ -1028,37 +1126,7 @@ impl Engine {
         }
     }
 
-    fn set_monitor(&mut self, enabled: bool, _source: Option<String>) -> Result<()> {
-        if let Some(p) = self.pipeline.as_mut() {
-            if enabled {
-                if p.monitor.is_none() {
-                    let mut child = spawn_monitor_playback()?;
-                    let stdin = take_wav_stdin(&mut child)?;
-                    if let Ok(mut guard) = p.monitor_in.lock() {
-                        *guard = Some(stdin);
-                    }
-                    p.monitor = Some(child);
-                }
-            } else {
-                if let Ok(mut guard) = p.monitor_in.lock() {
-                    guard.take();
-                }
-                if let Some(mut child) = p.monitor.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            self.monitor = enabled;
-        } else if enabled {
-            // Con el motor apagado no se abre ningun audio de monitoreo directo.
-            bail!("enciende el microfono para escucharte");
-        } else {
-            self.monitor = false;
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<()> {
+    fn stop_processing(&mut self) {
         if let Some(mut p) = self.pipeline.take() {
             if let Ok(mut guard) = p.monitor_in.lock() {
                 guard.take();
@@ -1081,17 +1149,256 @@ impl Engine {
                 let _ = t.join();
             }
         }
-        if let Some(mut lb) = self.loopback.take() {
-            let _ = lb.kill();
-            let _ = lb.wait();
-        }
-        if let Some(prev) = self.prev_default_source.take() {
-            let _ = Command::new("wpctl")
-                .args(["set-default", &prev.to_string()])
-                .output();
-        }
         self.fx_shared = None;
         self.started_at = None;
+    }
+
+    fn stop_loopback(&mut self) {
+        kill_child(&mut self.loopback);
+    }
+
+    fn kill_raw_pass(&mut self) {
+        kill_child(&mut self.raw_pass);
+        self.raw_source = None;
+    }
+
+    fn kill_raw_monitor(&mut self) {
+        kill_child(&mut self.raw_monitor);
+    }
+
+    fn restore_default_source(&mut self) {
+        if self.default_is_virtual {
+            if let Some(prev) = self.prev_default_source {
+                let _ = Command::new("wpctl")
+                    .args(["set-default", &prev.to_string()])
+                    .output();
+            }
+            self.default_is_virtual = false;
+        }
+    }
+
+    fn ensure_loopback(&mut self) -> Result<()> {
+        let alive = match self.loopback.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        };
+        if alive {
+            return Ok(());
+        }
+        self.stop_loopback();
+        let mut lb = spawn_loopback()?;
+        thread::sleep(Duration::from_millis(400));
+        if let Ok(Some(st)) = lb.try_wait() {
+            bail!("pw-loopback termino antes de tiempo ({st})");
+        }
+        self.loopback = Some(lb);
+        Ok(())
+    }
+
+    fn set_virtual_default(&mut self) {
+        let status = wpctl_status();
+        let cur_id = parse_default_source(&status);
+        let cur_is_virtual = cur_id
+            .and_then(node_name_for_id)
+            .map(|n| n == MIC_NAME)
+            .unwrap_or(false);
+        if !cur_is_virtual && self.prev_default_source.is_none() {
+            self.prev_default_source = cur_id;
+        }
+        if let Some(id) = find_node_id(&status, MIC_NAME) {
+            let _ = Command::new("wpctl")
+                .args(["set-default", &id.to_string()])
+                .output();
+            self.default_is_virtual = true;
+        }
+    }
+
+    fn resolve_capture_source(&self, requested: Option<&str>) -> Option<String> {
+        if let Some(s) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if s != MIC_NAME && !s.contains("purrfectmic") {
+                return Some(s.to_string());
+            }
+        }
+        let status = wpctl_status();
+        if let Some(id) = parse_default_source(&status) {
+            if let Some(name) = node_name_for_id(id) {
+                if name != MIC_NAME && !name.contains("purrfectmic") {
+                    return Some(name);
+                }
+            }
+        }
+        if let Some(prev) = self.prev_default_source {
+            if let Some(name) = node_name_for_id(prev) {
+                if name != MIC_NAME && !name.contains("purrfectmic") {
+                    return Some(name);
+                }
+            }
+        }
+        for id in source_ids_from_status(&status) {
+            if let Some(name) = node_name_for_id(id) {
+                if name != MIC_NAME && !name.contains("purrfectmic") {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    fn start_raw_monitor_for(&mut self, source: Option<String>) -> Result<()> {
+        self.kill_raw_monitor();
+        let child = spawn_raw_monitor(source.as_deref())?;
+        self.raw_monitor = Some(child);
+        Ok(())
+    }
+
+    fn start_raw_passthrough_for(
+        &mut self,
+        requested_source: Option<&str>,
+        force_restart: bool,
+    ) -> Result<()> {
+        let resolved = self.resolve_capture_source(requested_source);
+        let alive = self
+            .raw_pass
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false);
+        if alive && !force_restart && self.raw_source == resolved {
+            return Ok(());
+        }
+        self.kill_raw_pass();
+        self.kill_raw_monitor();
+        self.ensure_loopback()?;
+        if self.default_is_virtual {
+            self.set_virtual_default();
+        }
+        let child = spawn_raw_passthrough(resolved.as_deref())?;
+        self.raw_pass = Some(child);
+        self.raw_source = resolved;
+        Ok(())
+    }
+
+    fn stop_for_start(&mut self) {
+        self.stop_processing();
+        self.kill_raw_pass();
+        self.kill_raw_monitor();
+        self.stop_loopback();
+        self.restore_default_source();
+        self.monitor = false;
+        self.prev_default_source = None;
+        self.raw_source = None;
+    }
+
+    /// Apaga el motor procesado. Si la UI pidio el paso directo, el micro virtual
+    /// sigue disponible con el micro crudo y "Escucharse" pasa a monitorear el crudo.
+    fn stop_for_idle(&mut self) {
+        self.stop_processing();
+        self.kill_raw_monitor();
+        if self.passthrough_requested {
+            let src = self.source.clone();
+            if let Err(e) = self.start_raw_passthrough_for(src.as_deref(), true) {
+                eprintln!("[openkrisp] no se pudo mantener el paso directo del micro: {e:#}");
+                self.kill_raw_pass();
+                self.stop_loopback();
+                self.restore_default_source();
+                self.monitor = false;
+                return;
+            }
+            if self.monitor {
+                let resolved = self.raw_source.clone();
+                if let Err(e) = self.start_raw_monitor_for(resolved) {
+                    eprintln!("[openkrisp] no se pudo iniciar el monitoreo directo: {e:#}");
+                    self.monitor = false;
+                }
+            }
+        } else {
+            self.kill_raw_pass();
+            self.stop_loopback();
+            self.restore_default_source();
+            self.monitor = false;
+        }
+    }
+
+    fn stop_for_quit(&mut self) {
+        self.stop_processing();
+        self.kill_raw_pass();
+        self.kill_raw_monitor();
+        self.stop_loopback();
+        self.restore_default_source();
+        self.monitor = false;
+        self.passthrough_requested = false;
+        self.source = None;
+        self.prev_default_source = None;
+    }
+
+    fn recover_after_start_error(&mut self) {
+        self.stop_processing();
+        self.monitor = false;
+        if self.passthrough_requested {
+            let src = self.source.clone();
+            if let Err(e) = self.start_raw_passthrough_for(src.as_deref(), true) {
+                eprintln!("[openkrisp] no se pudo restaurar el paso directo: {e:#}");
+            }
+        } else {
+            self.stop_loopback();
+            self.restore_default_source();
+        }
+    }
+
+    fn set_source(&mut self, source: Option<String>) -> Result<()> {
+        self.source = source;
+        self.passthrough_requested = true;
+        if self.pipeline.is_some() {
+            return Ok(());
+        }
+        let src = self.source.clone();
+        self.start_raw_passthrough_for(src.as_deref(), false)?;
+        if self.monitor && self.raw_monitor.is_none() {
+            let resolved = self.raw_source.clone();
+            if let Err(e) = self.start_raw_monitor_for(resolved) {
+                self.monitor = false;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_monitor(&mut self, enabled: bool, _source: Option<String>) -> Result<()> {
+        if let Some(p) = self.pipeline.as_mut() {
+            if enabled {
+                if p.monitor.is_none() {
+                    let mut child = spawn_monitor_playback()?;
+                    let stdin = take_wav_stdin(&mut child)?;
+                    if let Ok(mut guard) = p.monitor_in.lock() {
+                        *guard = Some(stdin);
+                    }
+                    p.monitor = Some(child);
+                }
+            } else {
+                if let Ok(mut guard) = p.monitor_in.lock() {
+                    guard.take();
+                }
+                if let Some(mut child) = p.monitor.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            self.monitor = enabled;
+        } else if enabled {
+            // Con el motor apagado se monitorea el micro crudo (lo mismo que recibe
+            // el micro virtual), usando pw-loopback nativo.
+            self.passthrough_requested = true;
+            let src = self.source.clone();
+            self.start_raw_passthrough_for(src.as_deref(), false)?;
+            let resolved = self.raw_source.clone();
+            self.monitor = true;
+            if let Err(e) = self.start_raw_monitor_for(resolved) {
+                self.monitor = false;
+                return Err(e);
+            }
+        } else {
+            self.kill_raw_monitor();
+            self.monitor = false;
+        }
         Ok(())
     }
 
@@ -1150,7 +1457,6 @@ impl Engine {
         self.fx = fx.clone();
         let fx_shared = Arc::new(Mutex::new(Enhancement::new(&fx)));
         let monitor = monitor.unwrap_or(self.monitor);
-        self.monitor = monitor;
 
         // Validar el motor antes de tocar el audio en vivo.
         let mut denoiser = None;
@@ -1172,34 +1478,25 @@ impl Engine {
                 )?);
             }
         }
-        self.stop()?;
+        self.stop_for_start();
+        self.monitor = monitor;
+        self.source = source.clone();
 
         // Resolver el micro real ANTES de cambiar el micro por defecto:
         // si no, la captura se conectaria a nuestro propio micro virtual.
         let status = wpctl_status();
         let prev_default = parse_default_source(&status);
-        let mut capture_source = source.clone();
-        if capture_source.is_none() {
-            if let Some(id) = prev_default {
-                capture_source = node_name_for_id(id);
-            }
-        }
+        let capture_source = self.resolve_capture_source(source.as_deref());
 
-        let mut loopback = spawn_loopback()?;
-        thread::sleep(Duration::from_millis(500));
-        if let Ok(Some(status)) = loopback.try_wait() {
-            bail!("pw-loopback termino antes de tiempo ({status})");
-        }
-        self.loopback = Some(loopback);
-
+        self.ensure_loopback()?;
         if set_default {
-            self.prev_default_source = prev_default;
-            let status = wpctl_status();
-            if let Some(id) = find_node_id(&status, MIC_NAME) {
-                let _ = Command::new("wpctl")
-                    .args(["set-default", &id.to_string()])
-                    .output();
+            if let Some(id) = prev_default {
+                if node_name_for_id(id).as_deref() != Some(MIC_NAME) {
+                    self.prev_default_source = Some(id);
+                }
             }
+            self.default_is_virtual = false;
+            self.set_virtual_default();
         }
 
         let spawned = match engine {
@@ -1211,21 +1508,7 @@ impl Engine {
             ),
             _ => spawn_pipeline_worker(worker_cmds, capture_source, fx_shared.clone(), monitor),
         };
-        let pipeline = match spawned {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(mut lb) = self.loopback.take() {
-                    let _ = lb.kill();
-                    let _ = lb.wait();
-                }
-                if let Some(prev) = self.prev_default_source.take() {
-                    let _ = Command::new("wpctl")
-                        .args(["set-default", &prev.to_string()])
-                        .output();
-                }
-                return Err(e);
-            }
-        };
+        let pipeline = spawned?;
         self.pipeline = Some(pipeline);
         self.fx_shared = Some(fx_shared);
 
@@ -1246,7 +1529,6 @@ impl Engine {
             None => false,
         };
         if capture_dead.is_some() || playback_dead.is_some() || worker_dead {
-            let _ = self.stop();
             bail!("el audio no pudo iniciarse; revisa la fuente y el motor");
         }
 
@@ -1319,10 +1601,10 @@ fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool
             ) {
                 Ok(()) => engine.status_reply(),
                 Err(e) => {
-                    engine.monitor = false;
+                    engine.recover_after_start_error();
                     let mut r = Reply::error(format!("{e:#}"));
                     r.active = engine.pipeline.is_some();
-                    r.monitor = Some(false);
+                    r.monitor = Some(engine.monitor);
                     r
                 }
             }
@@ -1339,17 +1621,26 @@ fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool
                 r
             }
         },
-        Request::Stop => match engine.stop() {
-            Ok(()) => {
-                engine.monitor = false;
-                engine.status_reply()
+        Request::SetSource { source } => {
+            let source = source
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match engine.set_source(source) {
+                Ok(()) => engine.status_reply(),
+                Err(e) => {
+                    let mut r = Reply::error(format!("no se pudo usar el microfono: {e:#}"));
+                    r.monitor = Some(engine.monitor);
+                    r
+                }
             }
-            Err(e) => Reply::error(format!("{e:#}")),
-        },
+        }
+        Request::Stop => {
+            engine.stop_for_idle();
+            engine.status_reply()
+        }
         Request::Status => engine.status_reply(),
         Request::Quit => {
-            let _ = engine.stop();
-            engine.monitor = false;
+            engine.stop_for_quit();
             quit = true;
             engine.status_reply()
         }
@@ -1390,7 +1681,7 @@ fn run_daemon() -> Result<()> {
             Err(e) => eprintln!("[openkrisp] conexion: {e:#}"),
         }
     }
-    let _ = engine.stop();
+    engine.stop_for_quit();
     let _ = fs::remove_file(&sock);
     Ok(())
 }

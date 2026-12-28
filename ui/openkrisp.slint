@@ -1428,7 +1428,9 @@ export component AppWindow inherits Window {
                     width: 360px;
                     height: 32px;
                     wrap: word-wrap;
-                    text: "Mayor calidad de voz (~40 ms en CPU). El interruptor «Modo GPU» usa la placa de video (DirectML) y libera CPU; la latencia depende del equipo.";
+                    text: State.show-gpu
+                        ? "Mayor calidad de voz (~40 ms en CPU). El interruptor «Modo GPU» usa la placa de video (DirectML) y libera CPU; la latencia depende del equipo."
+                        : "Mayor calidad de voz (~40 ms en CPU). El motor procesa la voz en el equipo sin usar GPU.";
                     font-size: 11.5px;
                     color: Theme.muted;
                 }

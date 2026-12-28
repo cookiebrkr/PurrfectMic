@@ -436,15 +436,7 @@ fn inspect_source(id: u32) -> Option<(String, String)> {
         return None;
     }
     let desc = node_field(&text, "node.description").unwrap_or_else(|| name.clone());
-    let nick = node_field(&text, "node.nick");
-    let mut label = match nick {
-        Some(n) if !n.is_empty() && n.len() <= 34 => n,
-        _ => desc,
-    };
-    if label.chars().count() > 32 {
-        label = label.chars().take(31).collect::<String>() + "…";
-    }
-    Some((name, label))
+    Some((name, desc))
 }
 
 #[cfg(unix)]
@@ -496,7 +488,25 @@ fn list_sources() -> Vec<(String, String)> {
             }
         }
     }
+    // Etiqueta completa y, si dos micros se llaman exactamente igual, se numeran
+    // para poder distinguirlos (igual que en Windows).
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    for (_, label) in &result {
+        *counts.entry(label.clone()).or_default() += 1;
+    }
+    let mut seen = std::collections::HashMap::<String, usize>::new();
     result
+        .into_iter()
+        .map(|(id, label)| {
+            if counts.get(&label).copied().unwrap_or(0) > 1 {
+                let n = seen.entry(label.clone()).or_insert(0);
+                *n += 1;
+                (id, format!("{label} ({n})"))
+            } else {
+                (id, label)
+            }
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -831,11 +841,6 @@ fn select_mic(
     if id == s.get_source_id().as_str() {
         return;
     }
-    #[cfg(unix)]
-    if s.get_active() {
-        set_toast(ui, deadline, "Apaga el microfono para cambiar de entrada", true);
-        return;
-    }
     s.set_source_id(id.as_str().into());
     {
         let mut c = cfg.borrow_mut();
@@ -847,8 +852,8 @@ fn select_mic(
     }
     let favs = cfg.borrow().fav_mics.clone();
     refresh_mic_models(ui, &favs);
-    #[cfg(windows)]
     if s.get_active() {
+        // Cambio en vivo: reinicia el pipeline con el micro nuevo.
         send_start(ui, cfg, cmd_tx, busy, deadline, "Cambiando entrada…");
     } else {
         // Motor apagado: el adaptador pasa el micro crudo del micro recien elegido.
@@ -857,8 +862,6 @@ fn select_mic(
             startup: false,
         });
     }
-    #[cfg(unix)]
-    let _ = (cmd_tx, busy);
 }
 
 #[cfg(unix)]
@@ -1098,7 +1101,6 @@ fn spawn_workers(
                             let _ = ev_tx.send(UiEvent::MonitorFailed(format!("{e:#}")));
                         }
                     }
-                    #[cfg(windows)]
                     Cmd::SetSource { source, startup } => {
                         let res = (|| -> Result<()> {
                             ensure_daemon()?;
@@ -1125,8 +1127,6 @@ fn spawn_workers(
                             }
                         }
                     }
-                    #[cfg(unix)]
-                    Cmd::SetSource { .. } => {}
                     Cmd::Quit => {
                         let _ = request(serde_json::json!({ "cmd": "quit" }), Duration::from_secs(6));
                         let _ = slint::invoke_from_event_loop(|| {
@@ -1246,7 +1246,6 @@ fn main() {
     }
 
     // Con el motor apagado, el adaptador sigue pasando el microfono crudo.
-    #[cfg(windows)]
     {
         let src = cfg.borrow().source.clone();
         let _ = cmd_tx.send(Cmd::SetSource {
@@ -1299,25 +1298,20 @@ fn main() {
                 return;
             }
             let active = s.get_active();
-            #[cfg(unix)]
-            if active {
-                set_toast(&ui, &deadline, "Apaga el microfono para cambiar el motor", true);
-                return;
-            }
             if active && s.get_engine().as_str() == id.as_str() {
                 return;
             }
-            s.set_engine(id.as_str().into());
-            cfg.borrow_mut().engine = id;
-            save_config(&cfg.borrow());
-            #[cfg(windows)]
+            {
+                s.set_engine(id.as_str().into());
+                cfg.borrow_mut().engine = id;
+                let snapshot = cfg.borrow().clone();
+                save_config(&snapshot);
+            }
             if active {
                 // Cambio en vivo: reinicia el pipeline sin apagar el microfono (pausa breve
                 // mientras se carga el nuevo motor).
                 send_start(&ui, &cfg, &cmd_tx, &busy, &deadline, "Cambiando motor…");
             }
-            #[cfg(unix)]
-            let _ = (&cmd_tx, &busy);
         });
     }
     {
@@ -1863,7 +1857,6 @@ fn main() {
                             s.set_mics(mics_model(&list, &c.fav_mics));
                             s.set_fav_mics(fav_mics_model(&list, &c.fav_mics));
                         }
-                        #[cfg(windows)]
                         {
                             // Reintentar el paso directo si el micro aparecio despues de abrir la app.
                             let src = cfg.borrow().source.clone();

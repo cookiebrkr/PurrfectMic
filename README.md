@@ -116,7 +116,7 @@ En Linux el audio pasa por PipeWire. El daemon `openkrisp` atiende por el socket
 ```bash
 openkrisp on       # crea PurrfectMic Mic (DPDFNet8) y lo deja como micro por defecto
 openkrisp status   # estado y tiempo encendido
-openkrisp off      # apaga el micro virtual y restaura el micro por defecto
+openkrisp off      # apaga el motor; desde la UI el micro virtual sigue con paso directo del micro crudo
 openkrisp quit     # apaga y cierra el daemon
 ```
 
@@ -132,7 +132,9 @@ El motor `dpdf` es el de por defecto (`dpdfnet8_48khz_hr` o `dpdfnet2_48khz_hr`)
 
 El pipeline es `pw-cat -r` (micro real) → DPDFNet8 en Rust → `pw-cat -p` → sink de `pw-loopback` → `PurrfectMic Mic`.
 
-El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa. En Linux el monitoreo de "Escucharse" solo se hace con el motor encendido; con el micro apagado no se abre audio.
+El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa.
+
+Con la interfaz abierta y el motor apagado, el daemon mantiene `PurrfectMic Mic` disponible con un **paso directo del micro real** (sin procesar ni mejoras) mediante `pw-loopback` hacia `purrfectmic_sink`, igual que en Windows: al encender el motor pasa a recibir la voz procesada y, al apagarlo, vuelve al micro crudo. El paso directo se elige con `set_source`; si el micro elegido no está disponible, usa el predeterminado. Al salir de la app se cierra el micro virtual y se restaura el micro por defecto que hubiera antes.
 
 ### Filtro de voz (experimental)
 
@@ -151,9 +153,11 @@ Está pensado para turnos de palabra sin voces encimadas. Tarda 1 o 2 s en detec
 
 La interfaz está en `ui/openkrisp.slint` y `src/bin/openkrisp-ui.rs` (Slint 1.19 con winit y femtovg, con renderizado por software como respaldo). Tiene botón de encendido, medidores, selector de motor (DPDFNet8 o DFN3), selector de micrófono de PipeWire con botón Actualizar, pestaña "Mejoras de voz" (Ganancia -12..+50 dB, Cuerpo/Claridad/Aire ±6 dB, Compresión 0-100 %, Limitador -1 dBFS, Restablecer) y, en Linux, pestaña "Filtro de voz" para añadir WAV con kdialog/zenity o grabar 8 s con pw-record. También tiene avisos flotantes y bandeja del sistema.
 
-Los cambios de Mejoras se aplican en vivo con `set_fx`. En Linux, el motor y el micrófono solo se pueden cambiar con el micro apagado; en Windows se cambian en vivo.
+La interfaz es la misma versión compacta que en Windows: cabecera con botón "?" de ayuda (latencias y explicación de los controles), selector de motor con píldoras unificadas, selector de micrófono con **favoritos** (botón "+" abre la lista completa con nombres completos y, si hay duplicados, numerados; la estrella fija el micro en la barra y lo usa; se guarda en `ui.json`), barra de "Escucharse" en la fila del micrófono y sin contador de tiempo al aire. En Linux se mantiene visible la pestaña "Filtro de voz"; el Modo GPU y el actualizador quedan ocultos porque son exclusivos de Windows.
 
-"Escucharse" está en la fila del micrófono. En Linux solo funciona con el micro encendido: se oye la salida procesada (DPDFNet + Mejoras + filtro de voz) y, si el motor está apagado, el interruptor no se activa ni se abre ningún audio. En Windows funciona también con el motor apagado (se oye el micro crudo) y sigue activo al apagar el micro. Al abrir la app siempre empieza apagado. El daemon lo controla con `set_monitor`. Conviene usar auriculares para evitar el acople.
+Los cambios de Mejoras se aplican en vivo con `set_fx`. El motor y el micrófono se pueden cambiar también en vivo con el micrófono encendido, tanto en Windows como en Linux: la app reinicia el audio por dentro con una pausa breve mientras carga el motor nuevo.
+
+"Escucharse" está en la fila del micrófono. Funciona con el motor encendido (se oye la salida procesada: DPDFNet + Mejoras + filtro de voz) y con el motor apagado (se oye el micro crudo, lo mismo que recibe el micro virtual). Sigue activo al apagar el motor: pasa a monitorear el micro crudo, y se puede activar o apagar en vivo en ambos estados. En Linux el monitoreo directo usa `pw-loopback` nativo (sin cortes ni retardo artificial); con el motor encendido se monitorea la salida procesada. Al abrir la app siempre empieza apagado. El daemon lo controla con `set_monitor`. Conviene usar auriculares para evitar el acople.
 
 La configuración de la interfaz está en `~/.config/openkrisp/ui.json` y las muestras grabadas en `~/.config/openkrisp/samples/`.
 
