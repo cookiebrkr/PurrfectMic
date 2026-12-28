@@ -150,10 +150,6 @@ fn load_config() -> UiConfig {
     if !matches!(cfg.engine.as_str(), "dpdf" | "dsp") {
         cfg.engine = "dpdf".into();
     }
-    #[cfg(not(windows))]
-    {
-        cfg.gpu_enabled = false;
-    }
     if !matches!(cfg.voice_mode.as_str(), "off" | "exclude" | "only") {
         cfg.voice_mode = "off".into();
     }
@@ -391,6 +387,93 @@ fn start_update_install(info: &UpdateCheck, state_dir: &Path) -> Result<std::pro
     cmd.spawn().context("no se pudo iniciar el actualizador")
 }
 
+/// Actualizador ligero para Linux: consulta el mismo origen que Windows (GitHub
+/// Releases o manifiesto JSON) con curl y, si hay versión nueva, abre la página
+/// de descarga en el navegador (en Linux no hay instalador silencioso).
+#[cfg(unix)]
+fn check_updates_unix(url: String) -> Result<UpdateCheck, String> {
+    let url = if url.trim().is_empty() {
+        std::env::var("PURRFECTMIC_UPDATE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_UPDATE_URL.to_string())
+    } else {
+        url
+    };
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            "-H",
+            "User-Agent: PurrfectMic-Updater",
+            "-H",
+            "Accept: application/vnd.github+json, application/json",
+            &url,
+        ])
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "no se pudo consultar el origen de actualizaciones ({})",
+            out.status
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("respuesta invalida del actualizador: {e}"))?;
+    let (latest, link) = if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+        (
+            ver.to_string(),
+            v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        )
+    } else if let Some(tag) = v.get("tag_name").and_then(|x| x.as_str()) {
+        let link = v
+            .get("html_url")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                "https://github.com/cookiebrkr/PurrfectMic/releases/latest".to_string()
+            });
+        (tag.to_string(), link)
+    } else {
+        return Err("El origen de actualizaciones no indica ninguna versión".to_string());
+    };
+    let normalize = |s: &str| -> String {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("0")
+            .to_string()
+    };
+    let parse = |s: &str| -> Vec<u32> {
+        s.split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let latest_norm = normalize(&latest);
+    let mut cur = parse(APP_VERSION);
+    let mut new = parse(&latest_norm);
+    cur.resize(4, 0);
+    new.resize(4, 0);
+    let status = if new > cur {
+        if link.is_empty() {
+            return Err(
+                "Hay una versión nueva pero el origen no indica dónde descargarla".to_string(),
+            );
+        }
+        "available"
+    } else {
+        "latest"
+    };
+    Ok(UpdateCheck {
+        status: status.to_string(),
+        latest: latest_norm,
+        url: link,
+        sha256: String::new(),
+    })
+}
+
 #[cfg(unix)]
 fn configure_child(cmd: &mut Command) {
     unsafe {
@@ -603,7 +686,7 @@ fn default_model(engine: &str) -> &'static str {
 fn effective_engine(algorithm: &str, gpu_enabled: bool) -> &'static str {
     if algorithm == "dsp" {
         "dsp"
-    } else if gpu_enabled && cfg!(windows) {
+    } else if gpu_enabled {
         "gpu"
     } else {
         "dpdf"
@@ -791,10 +874,7 @@ fn spawn_update_check(ev_tx: mpsc::Sender<UiEvent>, url: String, manual: bool) {
             check_updates_blocking(url)
         };
         #[cfg(not(windows))]
-        let res: Result<UpdateCheck, String> = {
-            let _ = url;
-            Err("El actualizador solo esta disponible en Windows".to_string())
-        };
+        let res: Result<UpdateCheck, String> = check_updates_unix(url);
         let _ = ev_tx.send(UiEvent::UpdateChecked { res, manual });
     });
 }
@@ -1241,8 +1321,8 @@ fn main() {
         apply_fx(&ui, &c.fx);
         s.set_app_version(APP_VERSION.into());
         s.set_show_voice_filter(SHOW_VOICE_FILTER);
-        s.set_show_updater(cfg!(windows));
-        s.set_show_gpu(cfg!(windows));
+        s.set_show_updater(true);
+        s.set_show_gpu(true);
     }
 
     // Con el motor apagado, el adaptador sigue pasando el microfono crudo.
@@ -1254,9 +1334,8 @@ fn main() {
         });
     }
 
-    // Actualizador: comprobacion automatica y silenciosa al arrancar (solo Windows).
+    // Actualizador: comprobacion automatica y silenciosa al arrancar.
     // Se puede desactivar con PURRFECTMIC_NO_UPDATE_CHECK=1.
-    #[cfg(windows)]
     if std::env::var("PURRFECTMIC_NO_UPDATE_CHECK").map(|v| v != "1").unwrap_or(true) {
         let url = cfg.borrow().update_url.clone();
         spawn_update_check(ev_tx.clone(), url, false);
@@ -1329,25 +1408,16 @@ fn main() {
             if s.get_engine().as_str() != "dpdf" {
                 return;
             }
-            #[cfg(not(windows))]
-            {
-                let _ = (&cmd_tx, &busy, &deadline);
-                s.set_gpu_enabled(false);
+            if cfg.borrow().gpu_enabled == enabled {
+                s.set_gpu_enabled(enabled);
                 return;
             }
-            #[cfg(windows)]
-            {
-                if cfg.borrow().gpu_enabled == enabled {
-                    s.set_gpu_enabled(enabled);
-                    return;
-                }
-                s.set_gpu_enabled(enabled);
-                cfg.borrow_mut().gpu_enabled = enabled;
-                save_config(&cfg.borrow());
-                if s.get_active() {
-                    // Cambio en vivo entre GPU y CPU para DPDFNet8.
-                    send_start(&ui, &cfg, &cmd_tx, &busy, &deadline, "Cambiando modo…");
-                }
+            s.set_gpu_enabled(enabled);
+            cfg.borrow_mut().gpu_enabled = enabled;
+            save_config(&cfg.borrow());
+            if s.get_active() {
+                // Cambio en vivo entre GPU y CPU para DPDFNet8.
+                send_start(&ui, &cfg, &cmd_tx, &busy, &deadline, "Cambiando modo…");
             }
         });
     }
@@ -1637,8 +1707,37 @@ fn main() {
             }
             #[cfg(not(windows))]
             {
-                let _ = (&pending_update, &deadline);
-                set_toast(&ui, &deadline, "El actualizador solo está disponible en Windows", true);
+                let info = pending_update.borrow().clone();
+                match info {
+                    Some(info) if info.status == "available" && !info.url.is_empty() => {
+                        match Command::new("xdg-open")
+                            .arg(&info.url)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            Ok(_) => set_toast(
+                                &ui,
+                                &deadline,
+                                "Abriendo la página de la nueva versión…",
+                                false,
+                            ),
+                            Err(e) => set_toast(
+                                &ui,
+                                &deadline,
+                                format!("No se pudo abrir el navegador: {e}"),
+                                true,
+                            ),
+                        }
+                    }
+                    _ => set_toast(
+                        &ui,
+                        &deadline,
+                        "No hay ninguna actualización disponible",
+                        true,
+                    ),
+                }
             }
         });
     }
@@ -1741,8 +1840,18 @@ fn main() {
                                 if let Some(m) = reply.monitor {
                                     s.set_monitor_enabled(m);
                                 }
+                                let wanted_gpu =
+                                    s.get_engine().as_str() == "dpdf" && s.get_gpu_enabled();
                                 if let Some(e) = &reply.engine {
                                     sync_engine_state(&s, e.as_str());
+                                    if wanted_gpu && e.as_str() == "dpdf" {
+                                        set_toast(
+                                            &ui,
+                                            &deadline,
+                                            "GPU no disponible en este equipo; usando DPDFNet en CPU",
+                                            false,
+                                        );
+                                    }
                                 }
                                 s.set_level_in(level_to_ui(reply.level_in.unwrap_or(0.0)));
                                 s.set_level_out(level_to_ui(reply.level_out.unwrap_or(0.0)));

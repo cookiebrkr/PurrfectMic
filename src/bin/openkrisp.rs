@@ -427,6 +427,20 @@ fn ort_lib_path(root: &PathBuf) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// ONNX Runtime 1.24.1 con OpenVINO: solo para el worker DPDFNet en modo GPU.
+fn ort_gpu_lib_path(root: &PathBuf) -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("OPENKRISP_ORT_GPU_LIB").map(PathBuf::from) {
+        if env_path.is_file() {
+            return Some(env_path);
+        }
+    }
+    let p = root
+        .join("runtime")
+        .join("linux-x86_64")
+        .join("libonnxruntime.so.1.24.1");
+    p.is_file().then_some(p)
+}
+
 fn speaker_runtime_paths(root: &PathBuf) -> Option<(PathBuf, PathBuf)> {
     let lib = root
         .join("runtime")
@@ -446,7 +460,7 @@ fn speaker_runtime_paths(root: &PathBuf) -> Option<(PathBuf, PathBuf)> {
 
 /// Worker DPDFNet en Rust puro (src/bin/openkrisp-dpdf-worker.rs) + ONNX Runtime del runtime.
 fn worker_command(engine: &str, model: &str) -> Result<Command> {
-    if engine != "dpdf" {
+    if engine != "dpdf" && engine != "gpu" {
         bail!("no hay worker para el motor {engine}");
     }
     let root = project_root();
@@ -464,16 +478,26 @@ fn worker_command(engine: &str, model: &str) -> Result<Command> {
     if !model_path.is_file() {
         bail!("no existe el modelo DPDFNet: {}", model_path.display());
     }
-    let ort_lib = ort_lib_path(&root)
-        .ok_or_else(|| anyhow!("no existe ONNX Runtime (runtime/linux-x86_64/libonnxruntime.so.1.32.0)"))?;
+    let ort_lib = if engine == "gpu" {
+        ort_gpu_lib_path(&root).ok_or_else(|| {
+            anyhow!("no existe ONNX Runtime GPU (runtime/linux-x86_64/libonnxruntime.so.1.24.1)")
+        })?
+    } else {
+        ort_lib_path(&root).ok_or_else(|| {
+            anyhow!("no existe ONNX Runtime (runtime/linux-x86_64/libonnxruntime.so.1.32.0)")
+        })?
+    };
     let mut cmd = Command::new(worker);
     cmd.arg("--model")
         .arg(model_path)
         .arg("--ort-lib")
         .arg(ort_lib)
         .arg("--threads")
-        .arg("2")
-        .stdin(Stdio::piped())
+        .arg("2");
+    if engine == "gpu" {
+        cmd.arg("--gpu");
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_child(&mut cmd);
@@ -1429,8 +1453,8 @@ impl Engine {
         } else {
             engine.trim()
         };
-        if engine != "dpdf" && engine != "dsp" {
-            bail!("motor desconocido: {engine} (usa dpdf o dsp)");
+        if engine != "dpdf" && engine != "gpu" && engine != "dsp" {
+            bail!("motor desconocido: {engine} (usa dpdf, gpu o dsp)");
         }
         let model = if model.trim().is_empty() {
             DEFAULT_MODEL
@@ -1474,7 +1498,7 @@ impl Engine {
                     &voice,
                     voice_mode,
                     voice_threshold,
-                    engine == "dpdf",
+                    engine == "dpdf" || engine == "gpu",
                 )?);
             }
         }
@@ -1508,7 +1532,25 @@ impl Engine {
             ),
             _ => spawn_pipeline_worker(worker_cmds, capture_source, fx_shared.clone(), monitor),
         };
-        let pipeline = spawned?;
+        let pipeline = match spawned {
+            Ok(p) => p,
+            Err(e) if engine == "gpu" => {
+                eprintln!("[openkrisp] GPU no disponible ({e:#}); usando DPDFNet en CPU");
+                return self.start(
+                    "dpdf",
+                    model,
+                    preset,
+                    source,
+                    set_default,
+                    voice,
+                    voice_mode,
+                    voice_threshold,
+                    Some(self.fx.clone()),
+                    Some(monitor),
+                );
+            }
+            Err(e) => return Err(e),
+        };
         self.pipeline = Some(pipeline);
         self.fx_shared = Some(fx_shared);
 
@@ -1533,7 +1575,7 @@ impl Engine {
         }
 
         self.engine = engine.to_string();
-        if engine == "dpdf" {
+        if engine == "dpdf" || engine == "gpu" {
             self.model = if model.starts_with("dpdfnet") {
                 model.to_string()
             } else {
@@ -1751,8 +1793,9 @@ fn print_status(r: &Reply) {
             (Some(m), Some(n)) => format!(" · filtro de voz {m} ({n} muestra(s))"),
             _ => String::new(),
         };
-        if engine == "dpdf" {
-            println!("OpenKrisp encendido · motor dpdf (DPDFNet8 48 kHz, latencia ~40 ms) · fuente: {source}{voice} · {up}s");
+        if engine == "dpdf" || engine == "gpu" {
+            let etiqueta = if engine == "gpu" { "gpu (OpenVINO)" } else { "dpdf (CPU)" };
+            println!("OpenKrisp encendido · motor {etiqueta} (DPDFNet8 48 kHz, latencia ~40 ms) · fuente: {source}{voice} · {up}s");
         } else {
             let model = r.model.as_deref().unwrap_or(DEFAULT_MODEL);
             let preset = r.preset.as_deref().unwrap_or("podcast");
@@ -1787,9 +1830,10 @@ fn cmd_on(
     });
     let reply = request(req)?.ok_or_else(|| anyhow!("daemon no disponible"))?;
     if reply.ok {
-        if reply.engine.as_deref() == Some("dpdf") {
+        if matches!(reply.engine.as_deref(), Some("dpdf" | "gpu")) {
             println!(
-                "OpenKrisp encendido (motor dpdf: DPDFNet8 48 kHz streaming, latencia ~40 ms). Elige \"OpenKrisp Mic\" como microfono en tus apps."
+                "OpenKrisp encendido (motor {}: DPDFNet8 48 kHz streaming, latencia ~40 ms). Elige \"PurrfectMic Mic\" como microfono en tus apps.",
+                reply.engine.as_deref().unwrap_or("dpdf")
             );
         } else {
             println!(

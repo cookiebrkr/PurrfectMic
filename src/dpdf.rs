@@ -103,7 +103,14 @@ impl DpdfNet {
             }
             #[cfg(not(windows))]
             {
-                bail!("el modo GPU solo está disponible en Windows");
+                // Linux: OpenVINO GPU (Intel iGPU/dGPU) via ONNX Runtime OpenVINO EP.
+                let ep = ort::ep::OpenVINO::default()
+                    .with_device_type("GPU")
+                    .build()
+                    .error_on_failure();
+                builder = builder
+                    .with_execution_providers([ep])
+                    .map_err(|e| anyhow!("no se pudo activar OpenVINO (GPU): {e}"))?;
             }
         }
         let session = builder

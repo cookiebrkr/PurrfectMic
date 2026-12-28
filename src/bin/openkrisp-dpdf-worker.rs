@@ -16,6 +16,9 @@ struct Args {
     ort_lib: PathBuf,
     #[arg(long, default_value_t = 2)]
     threads: usize,
+    /// Usar GPU (DirectML en Windows, OpenVINO en Linux)
+    #[arg(long)]
+    gpu: bool,
 }
 
 fn main() -> Result<()> {
@@ -25,8 +28,12 @@ fn main() -> Result<()> {
         a.model.display(),
         a.threads
     );
-    let mut model = DpdfNet::new(&a.model, &a.ort_lib, a.threads)
-        .with_context(|| format!("no se pudo cargar {}", a.model.display()))?;
+    let mut model = if a.gpu {
+        DpdfNet::new_gpu(&a.model, &a.ort_lib, a.threads)
+    } else {
+        DpdfNet::new(&a.model, &a.ort_lib, a.threads)
+    }
+    .with_context(|| format!("no se pudo cargar {} (gpu={})", a.model.display(), a.gpu))?;
     eprintln!("READY");
     let _ = std::io::stderr().flush();
 
