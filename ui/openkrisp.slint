@@ -691,18 +691,18 @@ export component AppWindow inherits Window {
             color: Theme.muted;
         }
 
-        // Interruptor GPU/CPU para DPDFNet8 (a la derecha de MOTOR). Por defecto GPU.
+        // Interruptor GPU/CPU para DPDFNet8 (alineado con el de Escucharse). Por defecto GPU.
         if State.show-gpu : Switch {
-            x: 276px;
+            x: 306px;
             y: 162px;
             enabled: !State.busy && State.engine == "dpdf";
             checked <=> State.gpu-enabled;
             toggled(v) => { Actions.gpu-changed(v); }
         }
         if State.show-gpu : Text {
-            x: 320px;
+            x: 350px;
             y: 163px;
-            width: 100px;
+            width: 70px;
             height: 18px;
             horizontal-alignment: right;
             vertical-alignment: center;
@@ -766,51 +766,26 @@ export component AppWindow inherits Window {
         }
 
         Switch {
-            x: 300px;
+            x: 306px;
             y: 239px;
             enabled: !State.busy;
             checked <=> State.monitor-enabled;
             toggled(v) => { Actions.monitor-changed(v); }
         }
         Text {
-            x: 344px;
+            x: 350px;
             y: 240px;
-            width: 76px;
+            width: 70px;
             height: 18px;
             horizontal-alignment: right;
             vertical-alignment: center;
             text: "Escucharse";
-            font-size: 12px;
+            font-size: 12.5px;
             font-weight: 500;
             color: State.monitor-enabled ? Theme.accent : Theme.text-2;
         }
-        Rectangle {
-            x: 224px;
-            y: 240px;
-            width: 70px;
-            height: 18px;
-            background: transparent;
 
-            Text {
-                x: 0;
-                y: 0;
-                width: 100%;
-                height: 100%;
-                horizontal-alignment: right;
-                vertical-alignment: center;
-                text: "Actualizar";
-                font-size: 12.5px;
-                font-weight: 600;
-                color: ref_touch.has-hover && !State.busy ? Theme.accent : Theme.text;
-            }
-            ref_touch := TouchArea {
-                enabled: !State.busy;
-                mouse-cursor: pointer;
-                clicked => { Actions.refresh-mics(); }
-            }
-        }
-
-        // Barra de microfono: Predeterminado + favoritos + boton "+" (abre la lista completa).
+        // Barra de microfono: Predeterminado + favoritos + actualizar + boton "+".
         HorizontalLayout {
             x: 20px;
             y: 270px;
@@ -820,8 +795,8 @@ export component AppWindow inherits Window {
 
             Flickable {
                 horizontal-stretch: 1;
-                min-width: 362px;
-                max-width: 362px;
+                min-width: 324px;
+                max-width: 324px;
                 height: 32px;
                 content-width: max(self.width, fav_row.width);
                 content-height: 32px;
@@ -846,6 +821,40 @@ export component AppWindow inherits Window {
                         enabled: !State.busy;
                         clicked => { Actions.select-mic(f.id); }
                     }
+                }
+            }
+
+            // Boton icono para recargar la lista de microfonos (a la izquierda del "+").
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 7px;
+                background: ref_touch.has-hover && !State.busy ? Theme.surface-2 : Theme.surface;
+                border-width: 1px;
+                border-color: Theme.stroke;
+                opacity: State.busy ? 0.55 : 1;
+                animate background { duration: 140ms; }
+
+                Path {
+                    x: 8px;
+                    y: 8px;
+                    width: 16px;
+                    height: 16px;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: "M 13.1 5.9 A 5.4 5.4 0 1 0 13.4 9.5 M 13.1 2.9 L 13.1 5.9 L 10.1 5.9";
+                    stroke: ref_touch.has-hover && !State.busy ? Theme.accent : Theme.text;
+                    stroke-width: 1.6px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                }
+                ref_touch := TouchArea {
+                    enabled: !State.busy;
+                    mouse-cursor: pointer;
+                    clicked => { Actions.refresh-mics(); }
                 }
             }
 
@@ -1012,7 +1021,7 @@ export component AppWindow inherits Window {
             }
             FxSlider {
                 x: 20px;
-                y: 436.5px;
+                y: 437px;
                 width: 190px;
                 value-inset: 4px;
                 label: "Claridad";
@@ -1024,7 +1033,7 @@ export component AppWindow inherits Window {
             }
             FxSlider {
                 x: 230px;
-                y: 436.5px;
+                y: 437px;
                 width: 190px;
                 value-inset: 4px;
                 label: "Aire";
@@ -1036,7 +1045,7 @@ export component AppWindow inherits Window {
             }
             FxSlider {
                 x: 20px;
-                y: 492px;
+                y: 493px;
                 width: 400px;
                 label: "Compresión";
                 minimum: 0;
