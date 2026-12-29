@@ -13,7 +13,7 @@
 ; (windows\vbcable\fetch-vbcable.ps1 lo descarga y descomprime).
 
 #define MyAppName "PurrfectMic"
-#define MyAppVersion "0.4.10"
+#define MyAppVersion "0.4.11"
 #define MyAppPublisher "PurrfectMic"
 #define VbCableSource "..\..\winbuild\vbcable"
 
@@ -37,7 +37,7 @@ Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 SetupLogging=yes
-VersionInfoVersion=0.4.10.0
+VersionInfoVersion=0.4.11.0
 VersionInfoDescription=Instalador de PurrfectMic
 VersionInfoProductName=PurrfectMic
 
