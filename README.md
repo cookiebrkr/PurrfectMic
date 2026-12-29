@@ -38,6 +38,7 @@ La interfaz tiene:
 - Selector de micrófono: la barra muestra "Predeterminado" y los micrófonos favoritos, con un botón "+" que abre una ventana flotante con todos los micros disponibles y su nombre completo (si dos se llaman igual, aparecen numerados). La estrella marca un micro como favorito: queda fijo en la barra y la app lo usa. Los favoritos se guardan en `ui.json`.
 - Con el motor apagado, el adaptador virtual sigue recibiendo el micrófono crudo (sin procesar ni mejoras), para que las demás apps puedan seguir usando "PurrfectMic Mic" como si fuera el micro del sistema. Al encender el motor recibe la voz procesada.
 - Interruptor "Escucharse": devuelve por tu salida de audio real lo que se envía al micrófono virtual. Con el micro encendido se oye la voz procesada (DPDFNet + Mejoras de voz) y con el micro apagado se oye el micrófono crudo. Funciona con el motor encendido o apagado, al abrir la app siempre empieza apagado y, si lo apagas con el motor encendido, sigue activo pasando al micro crudo. Conviene usarlo con auriculares. Se puede activar y apagar en vivo.
+- Si suspendes el equipo y lo reanudas, PurrfectMic detecta que los streams de audio quedaron detenidos y reconstruye automáticamente el motor y el paso directo (conservando motor, modelo, micrófono, mejoras y "Escucharse"). Si el micrófono elegido no está disponible al volver, usa el predeterminado para no quedarte mudo.
 - Pestaña "Mejoras de voz", con cambios en vivo: Ganancia (-12 a +50 dB), Cuerpo (~180 Hz, ±6 dB), Claridad (~3,2 kHz, ±6 dB), Aire (~8,5 kHz, ±6 dB), Compresión (0 a 100 %, hasta 4:1 con umbral en -18 dB), Limitador a -1 dBFS y Restablecer. La ganancia alta sirve para micrófonos muy bajos; el limitador evita que la salida sature.
 - Botón "?" en la cabecera: abre una tarjeta con la latencia de cada motor y qué hace cada control de Mejoras.
 - Icono de actualización en la esquina inferior derecha.
@@ -135,6 +136,8 @@ El pipeline es `pw-cat -r` (micro real) → DPDFNet8 en Rust → `pw-cat -p` →
 El sonido procesado se reproduce como WAV por stdin con un colchón inicial de 8 KB en `WavWriter`. El `pw-cat -p` en modo raw por un pipe podía rellenar de ceros uno de cada cuatro bloques y se oía robótico; con el flujo WAV no pasa.
 
 Con la interfaz abierta y el motor apagado, el daemon mantiene `PurrfectMic Mic` disponible con un **paso directo del micro real** (sin procesar ni mejoras) mediante `pw-loopback` hacia `purrfectmic_sink`, igual que en Windows: al encender el motor pasa a recibir la voz procesada y, al apagarlo, vuelve al micro crudo. El paso directo se elige con `set_source`; si el micro elegido no está disponible, usa el predeterminado. Al salir de la app se cierra el micro virtual y se restaura el micro por defecto que hubiera antes.
+
+El daemon vigila el audio y detecta cuando el equipo sale de suspensión (comparando los relojes de arranque y monotónico): reinicia el pipeline procesado o el paso directo, recrea el `pw-loopback` y sus conexiones si PipeWire las perdió, vuelve a fijar `PurrfectMic Mic` como micro por defecto cuando corresponde y desmutea los nodos virtuales y el micro real. El micro anterior se recuerda por nombre (no por id de PipeWire) y se restaura aunque los nodos cambien de id al suspender.
 
 ### Filtro de voz (experimental)
 

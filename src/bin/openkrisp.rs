@@ -206,6 +206,16 @@ struct Pipeline {
     levels: Arc<Levels>,
 }
 
+struct PendingRestart {
+    attempts: u32,
+    next_try: Instant,
+    since: Instant,
+    was_virtual_default: bool,
+    monitor: bool,
+}
+
+const MAX_RESTART_ATTEMPTS: u32 = 8;
+
 #[derive(Default)]
 struct Engine {
     pipeline: Option<Pipeline>,
@@ -213,20 +223,28 @@ struct Engine {
     model: String,
     preset: String,
     source: Option<String>,
+    capture_source: Option<String>,
     started_at: Option<Instant>,
     loopback: Option<Child>,
-    prev_default_source: Option<u32>,
+    prev_default_source: Option<String>,
     voice_mode: String,
     voice_count: usize,
+    start_voice: Vec<String>,
+    start_voice_threshold: Option<f32>,
+    start_set_default: bool,
     fx: FxConfig,
     fx_shared: Option<Arc<Mutex<Enhancement>>>,
     monitor: bool,
+    last_idle_check: Option<Instant>,
     /// La UI pidio mantener el micro virtual con paso directo del micro crudo.
     passthrough_requested: bool,
     raw_pass: Option<Child>,
     raw_monitor: Option<Child>,
     raw_source: Option<String>,
     default_is_virtual: bool,
+    pending_restart: Option<PendingRestart>,
+    idle_retry_at: Option<Instant>,
+    last_link_check: Option<Instant>,
 }
 
 fn configure_child(cmd: &mut Command) {
@@ -236,6 +254,152 @@ fn configure_child(cmd: &mut Command) {
             Ok(())
         });
     }
+}
+
+fn child_alive(slot: &mut Option<Child>) -> bool {
+    match slot.as_mut() {
+        Some(c) => matches!(c.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
+fn node_is_muted(id: u32) -> Option<bool> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", &id.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(text.to_ascii_uppercase().contains("[MUTED]"))
+}
+
+fn node_volume(id: u32) -> Option<f32> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", &id.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rest = text.trim().strip_prefix("Volume:")?;
+    rest.split_whitespace().next()?.parse::<f32>().ok()
+}
+
+/// Desmutea un nodo (micro real o virtual) sin tocar su volumen. Si es virtual y
+/// quedo en volumen 0, lo devuelve a 1.0 para que las apps no reciban silencio.
+fn ensure_node_unmuted(id: u32, restore_volume: bool) {
+    if node_is_muted(id).unwrap_or(false) {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", &id.to_string(), "0"])
+            .output();
+    }
+    if restore_volume {
+        if let Some(v) = node_volume(id) {
+            if v < 0.001 {
+                let _ = Command::new("wpctl")
+                    .args(["set-volume", &id.to_string(), "1.0"])
+                    .output();
+            }
+        }
+    }
+}
+
+fn find_source_id_by_name(name: &str) -> Option<u32> {
+    let status = wpctl_status();
+    for id in source_ids_from_status(&status) {
+        if node_name_for_id(id).as_deref() == Some(name) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn source_exists_in_status(status: &str, name: &str) -> bool {
+    for id in source_ids_from_status(status) {
+        if node_name_for_id(id).as_deref() == Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pw_link_pairs() -> Vec<(String, String)> {
+    let out = match Command::new("pw-link").arg("-l").output() {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pairs = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        let leading = line.len() != trimmed.len();
+        if let Some(rest) = trimmed
+            .strip_prefix("|->")
+            .or_else(|| trimmed.strip_prefix("|<-"))
+        {
+            if let (Some(cur), Some(other)) = (&current, rest.split_whitespace().next()) {
+                pairs.push((cur.clone(), other.to_string()));
+                pairs.push((other.to_string(), cur.clone()));
+            }
+        } else if !leading && trimmed.contains(':') {
+            current = Some(trimmed.to_string());
+        }
+    }
+    pairs
+}
+
+fn node_part(port: &str) -> &str {
+    port.split(':').next().unwrap_or(port)
+}
+
+fn raw_pass_linked(resolved: Option<&str>, pairs: &[(String, String)]) -> bool {
+    if pairs.is_empty() {
+        return true;
+    }
+    let mut has_capture = resolved.is_none();
+    let mut has_output = false;
+    for (a, b) in pairs {
+        let (na, nb) = (node_part(a), node_part(b));
+        if na == "input.openkrisp-rawpass" {
+            if let Some(src) = resolved {
+                if nb == src {
+                    has_capture = true;
+                }
+            } else if nb != "purrfectmic_mic" && nb != "purrfectmic_sink" {
+                has_capture = true;
+            }
+        }
+        if (na == "output.openkrisp-rawpass" && nb == SINK_NAME)
+            || (na == SINK_NAME && nb == "output.openkrisp-rawpass")
+        {
+            has_output = true;
+        }
+    }
+    has_capture && has_output
+}
+
+fn pipeline_linked(capture_source: Option<&str>, pairs: &[(String, String)]) -> bool {
+    if pairs.is_empty() {
+        return true;
+    }
+    let mut has_capture = capture_source.is_none();
+    let mut has_output = false;
+    for (a, b) in pairs {
+        let (na, nb) = (node_part(a), node_part(b));
+        if na == "pw-cat" && nb == "pw-cat" {
+            continue;
+        }
+        if let Some(src) = capture_source {
+            if nb == "pw-cat" && na == src {
+                has_capture = true;
+            }
+        } else if nb == "pw-cat" && na.starts_with("alsa_") && na != SINK_NAME {
+            has_capture = true;
+        }
+        if (na == "pw-cat" && nb == SINK_NAME) || (na == SINK_NAME && nb == "pw-cat") {
+            has_output = true;
+        }
+    }
+    has_capture && has_output
 }
 
 fn spawn_loopback() -> Result<Child> {
@@ -1127,11 +1291,16 @@ fn node_name_for_id(id: u32) -> Option<String> {
 
 impl Engine {
     fn status_reply(&self) -> Reply {
-        let active = self.pipeline.is_some();
+        let pending = self.pending_restart.as_ref();
+        let active = self.pipeline.is_some() || pending.is_some();
         let (level_in, level_out) = match &self.pipeline {
             Some(p) => (Some(p.levels.get_in()), Some(p.levels.get_out())),
             None => (None, None),
         };
+        let uptime = self
+            .started_at
+            .map(|t| t.elapsed().as_secs())
+            .or_else(|| pending.map(|p| p.since.elapsed().as_secs()));
         Reply {
             ok: true,
             active,
@@ -1143,7 +1312,7 @@ impl Engine {
             model: active.then(|| self.model.clone()),
             preset: active.then(|| self.preset.clone()),
             source: if active { self.source.clone() } else { None },
-            uptime_s: self.started_at.map(|t| t.elapsed().as_secs()),
+            uptime_s: uptime,
             voice_mode: (active && self.voice_count > 0).then(|| self.voice_mode.clone()),
             voice_count: (active && self.voice_count > 0).then_some(self.voice_count),
             message: None,
@@ -1192,48 +1361,116 @@ impl Engine {
 
     fn restore_default_source(&mut self) {
         if self.default_is_virtual {
-            if let Some(prev) = self.prev_default_source {
-                let _ = Command::new("wpctl")
-                    .args(["set-default", &prev.to_string()])
-                    .output();
+            let mut restored = false;
+            if let Some(prev) = self.prev_default_source.clone() {
+                if let Some(id) = find_source_id_by_name(&prev) {
+                    let _ = Command::new("wpctl")
+                        .args(["set-default", &id.to_string()])
+                        .output();
+                    restored = true;
+                }
+            }
+            if !restored {
+                // El nodo fisico pudo cambiar de id/desaparecer tras suspender.
+                let status = wpctl_status();
+                for id in source_ids_from_status(&status) {
+                    if let Some(name) = node_name_for_id(id) {
+                        if name != MIC_NAME && !name.contains("purrfectmic") {
+                            let _ = Command::new("wpctl")
+                                .args(["set-default", &id.to_string()])
+                                .output();
+                            break;
+                        }
+                    }
+                }
             }
             self.default_is_virtual = false;
         }
     }
 
+    fn loopback_ok(&mut self) -> bool {
+        if !child_alive(&mut self.loopback) {
+            return false;
+        }
+        let status = wpctl_status();
+        find_node_id(&status, MIC_NAME).is_some() && find_node_id(&status, SINK_NAME).is_some()
+    }
+
+    fn ensure_virtual_unmuted(&self) {
+        let status = wpctl_status();
+        if let Some(id) = find_node_id(&status, MIC_NAME) {
+            ensure_node_unmuted(id, true);
+        }
+        if let Some(id) = find_node_id(&status, SINK_NAME) {
+            ensure_node_unmuted(id, true);
+        }
+    }
+
+    fn ensure_capture_unmuted(&self, resolved: Option<&str>) {
+        if let Some(src) = resolved {
+            if let Some(id) = find_source_id_by_name(src) {
+                ensure_node_unmuted(id, false);
+            }
+        }
+    }
+
     fn ensure_loopback(&mut self) -> Result<()> {
-        let alive = match self.loopback.as_mut() {
-            Some(c) => matches!(c.try_wait(), Ok(None)),
-            None => false,
-        };
-        if alive {
+        if self.loopback_ok() {
+            self.ensure_virtual_unmuted();
             return Ok(());
         }
         self.stop_loopback();
         let mut lb = spawn_loopback()?;
-        thread::sleep(Duration::from_millis(400));
-        if let Ok(Some(st)) = lb.try_wait() {
-            bail!("pw-loopback termino antes de tiempo ({st})");
+        let mut ready = false;
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(50));
+            if let Ok(Some(st)) = lb.try_wait() {
+                bail!("pw-loopback termino antes de tiempo ({st})");
+            }
+            let status = wpctl_status();
+            if find_node_id(&status, MIC_NAME).is_some()
+                && find_node_id(&status, SINK_NAME).is_some()
+            {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            let _ = lb.kill();
+            let _ = lb.wait();
+            bail!("pw-loopback no creo los nodos virtuales");
         }
         self.loopback = Some(lb);
+        self.ensure_virtual_unmuted();
         Ok(())
     }
 
     fn set_virtual_default(&mut self) {
         let status = wpctl_status();
         let cur_id = parse_default_source(&status);
-        let cur_is_virtual = cur_id
-            .and_then(node_name_for_id)
-            .map(|n| n == MIC_NAME)
+        let cur_name = cur_id.and_then(node_name_for_id);
+        let cur_is_virtual = cur_name
+            .as_deref()
+            .map(|n| n == MIC_NAME || n.contains("purrfectmic"))
             .unwrap_or(false);
         if !cur_is_virtual && self.prev_default_source.is_none() {
-            self.prev_default_source = cur_id;
+            if let Some(name) = cur_name {
+                if name != MIC_NAME && !name.contains("purrfectmic") {
+                    self.prev_default_source = Some(name);
+                }
+            }
         }
         if let Some(id) = find_node_id(&status, MIC_NAME) {
             let _ = Command::new("wpctl")
                 .args(["set-default", &id.to_string()])
                 .output();
             self.default_is_virtual = true;
+            ensure_node_unmuted(id, true);
+            if let Some(sink_id) = find_node_id(&status, SINK_NAME) {
+                ensure_node_unmuted(sink_id, true);
+            }
+        } else {
+            eprintln!("[openkrisp] no se encontro el nodo virtual {MIC_NAME} para fijarlo por defecto");
         }
     }
 
@@ -1251,11 +1488,12 @@ impl Engine {
                 }
             }
         }
-        if let Some(prev) = self.prev_default_source {
-            if let Some(name) = node_name_for_id(prev) {
-                if name != MIC_NAME && !name.contains("purrfectmic") {
-                    return Some(name);
-                }
+        if let Some(prev) = &self.prev_default_source {
+            if prev != MIC_NAME
+                && !prev.contains("purrfectmic")
+                && source_exists_in_status(&status, prev)
+            {
+                return Some(prev.clone());
             }
         }
         for id in source_ids_from_status(&status) {
@@ -1281,12 +1519,11 @@ impl Engine {
         force_restart: bool,
     ) -> Result<()> {
         let resolved = self.resolve_capture_source(requested_source);
-        let alive = self
-            .raw_pass
-            .as_mut()
-            .map(|c| matches!(c.try_wait(), Ok(None)))
-            .unwrap_or(false);
-        if alive && !force_restart && self.raw_source == resolved {
+        let alive = child_alive(&mut self.raw_pass);
+        let loop_ok = self.loopback_ok();
+        if alive && !force_restart && self.raw_source == resolved && loop_ok {
+            self.ensure_virtual_unmuted();
+            self.ensure_capture_unmuted(resolved.as_deref());
             return Ok(());
         }
         self.kill_raw_pass();
@@ -1295,13 +1532,19 @@ impl Engine {
         if self.default_is_virtual {
             self.set_virtual_default();
         }
+        self.ensure_virtual_unmuted();
+        self.ensure_capture_unmuted(resolved.as_deref());
         let child = spawn_raw_passthrough(resolved.as_deref())?;
         self.raw_pass = Some(child);
         self.raw_source = resolved;
+        self.idle_retry_at = None;
+        self.last_link_check = Some(Instant::now());
         Ok(())
     }
 
     fn stop_for_start(&mut self) {
+        self.pending_restart = None;
+        self.idle_retry_at = None;
         self.stop_processing();
         self.kill_raw_pass();
         self.kill_raw_monitor();
@@ -1310,11 +1553,16 @@ impl Engine {
         self.monitor = false;
         self.prev_default_source = None;
         self.raw_source = None;
+        self.capture_source = None;
+        self.last_link_check = None;
     }
 
     /// Apaga el motor procesado. Si la UI pidio el paso directo, el micro virtual
     /// sigue disponible con el micro crudo y "Escucharse" pasa a monitorear el crudo.
     fn stop_for_idle(&mut self) {
+        self.pending_restart = None;
+        self.idle_retry_at = None;
+        self.capture_source = None;
         self.stop_processing();
         self.kill_raw_monitor();
         if self.passthrough_requested {
@@ -1325,6 +1573,7 @@ impl Engine {
                 self.stop_loopback();
                 self.restore_default_source();
                 self.monitor = false;
+                self.idle_retry_at = Some(Instant::now() + Duration::from_millis(1500));
                 return;
             }
             if self.monitor {
@@ -1343,6 +1592,9 @@ impl Engine {
     }
 
     fn stop_for_quit(&mut self) {
+        self.pending_restart = None;
+        self.idle_retry_at = None;
+        self.capture_source = None;
         self.stop_processing();
         self.kill_raw_pass();
         self.kill_raw_monitor();
@@ -1352,6 +1604,7 @@ impl Engine {
         self.passthrough_requested = false;
         self.source = None;
         self.prev_default_source = None;
+        self.last_link_check = None;
     }
 
     fn recover_after_start_error(&mut self) {
@@ -1387,6 +1640,9 @@ impl Engine {
     }
 
     fn set_monitor(&mut self, enabled: bool, _source: Option<String>) -> Result<()> {
+        if let Some(p) = self.pending_restart.as_mut() {
+            p.monitor = enabled;
+        }
         if let Some(p) = self.pipeline.as_mut() {
             if enabled {
                 if p.monitor.is_none() {
@@ -1432,6 +1688,243 @@ impl Engine {
             if let Ok(mut guard) = shared.lock() {
                 *guard = Enhancement::new(&self.fx);
             }
+        }
+    }
+
+    fn schedule_pipeline_restart(&mut self, reason: &str) {
+        if self.pending_restart.is_some() {
+            return;
+        }
+        eprintln!("[openkrisp] reiniciando motor de audio ({reason})");
+        let was_virtual_default = self.default_is_virtual;
+        let monitor = self.monitor;
+        self.stop_processing();
+        self.kill_raw_monitor();
+        self.pending_restart = Some(PendingRestart {
+            attempts: 0,
+            next_try: Instant::now(),
+            since: Instant::now(),
+            was_virtual_default,
+            monitor,
+        });
+    }
+
+    fn retry_pending_restart(&mut self) {
+        let Some(mut p) = self.pending_restart.take() else {
+            return;
+        };
+        if Instant::now() < p.next_try {
+            self.pending_restart = Some(p);
+            return;
+        }
+        p.attempts += 1;
+        let engine = self.engine.clone();
+        let model = self.model.clone();
+        let preset = self.preset.clone();
+        let source = self.source.clone();
+        let set_default = self.start_set_default;
+        let voice = self.start_voice.clone();
+        let voice_mode = self.voice_mode.clone();
+        let threshold = self.start_voice_threshold;
+        let fx = Some(self.fx.clone());
+        let monitor = Some(p.monitor);
+        match self.start(
+            &engine,
+            &model,
+            &preset,
+            source,
+            set_default,
+            voice,
+            &voice_mode,
+            threshold,
+            fx,
+            monitor,
+        ) {
+            Ok(()) => {
+                eprintln!(
+                    "[openkrisp] motor de audio recuperado (intento {})",
+                    p.attempts
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[openkrisp] no se pudo recuperar el motor ({}/{}): {e:#}",
+                    p.attempts, MAX_RESTART_ATTEMPTS
+                );
+                self.monitor = p.monitor;
+                if self.passthrough_requested {
+                    let src = self.source.clone();
+                    match self.start_raw_passthrough_for(src.as_deref(), true) {
+                        Ok(()) => {
+                            if p.was_virtual_default {
+                                self.set_virtual_default();
+                            }
+                            if self.monitor && self.raw_monitor.is_none() {
+                                let resolved = self.raw_source.clone();
+                                if let Err(me) = self.start_raw_monitor_for(resolved) {
+                                    eprintln!(
+                                        "[openkrisp] no se pudo reiniciar el monitoreo directo: {me:#}"
+                                    );
+                                    self.monitor = false;
+                                }
+                            }
+                        }
+                        Err(pe) => {
+                            eprintln!("[openkrisp] paso directo de respaldo: {pe:#}");
+                        }
+                    }
+                } else {
+                    self.stop_loopback();
+                    self.restore_default_source();
+                    self.monitor = false;
+                }
+                if p.attempts < MAX_RESTART_ATTEMPTS {
+                    p.next_try = Instant::now() + Duration::from_millis(1000);
+                    self.pending_restart = Some(p);
+                } else {
+                    eprintln!(
+                        "[openkrisp] se agotaron los reintentos; queda el paso directo del micro"
+                    );
+                }
+            }
+        }
+    }
+
+    fn maintain_idle(&mut self, force: bool) {
+        if !self.passthrough_requested {
+            return;
+        }
+        let now = Instant::now();
+        if !force {
+            if let Some(t) = self.last_idle_check {
+                if now.duration_since(t) < Duration::from_millis(900) {
+                    return;
+                }
+            }
+            if let Some(t) = self.idle_retry_at {
+                if now < t {
+                    return;
+                }
+            }
+        }
+        self.last_idle_check = Some(now);
+
+        let resolved = self.resolve_capture_source(self.source.as_deref());
+        let pass_alive = child_alive(&mut self.raw_pass);
+        let loop_ok = self.loopback_ok();
+        let mut needs_restart = force || !pass_alive || !loop_ok || self.raw_source != resolved;
+        if !needs_restart {
+            let link_due = self
+                .last_link_check
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(true);
+            if link_due {
+                self.last_link_check = Some(Instant::now());
+                self.ensure_virtual_unmuted();
+                self.ensure_capture_unmuted(self.raw_source.as_deref());
+                let pairs = pw_link_pairs();
+                if !raw_pass_linked(self.raw_source.as_deref(), &pairs) {
+                    needs_restart = true;
+                }
+            }
+        }
+        if needs_restart {
+            let reason = if force {
+                "reanudación"
+            } else if !pass_alive {
+                "paso directo detenido"
+            } else if !loop_ok {
+                "nodos virtuales ausentes"
+            } else if self.raw_source != resolved {
+                "cambió el micrófono"
+            } else {
+                "conexiones perdidas"
+            };
+            eprintln!("[openkrisp] reiniciando paso directo del micro ({reason})");
+            let src = self.source.clone();
+            if let Err(e) = self.start_raw_passthrough_for(src.as_deref(), true) {
+                eprintln!("[openkrisp] no se pudo mantener el paso directo del micro: {e:#}");
+                self.idle_retry_at = Some(now + Duration::from_millis(1500));
+                return;
+            }
+            if self.monitor && self.raw_monitor.is_none() {
+                let resolved = self.raw_source.clone();
+                if let Err(e) = self.start_raw_monitor_for(resolved) {
+                    eprintln!("[openkrisp] no se pudo reiniciar el monitoreo directo: {e:#}");
+                    self.monitor = false;
+                }
+            }
+            return;
+        }
+        if self.monitor && !child_alive(&mut self.raw_monitor) {
+            let resolved = self.raw_source.clone();
+            if let Err(e) = self.start_raw_monitor_for(resolved) {
+                eprintln!("[openkrisp] no se pudo reiniciar el monitoreo directo: {e:#}");
+                self.monitor = false;
+            }
+        }
+    }
+
+    fn maintain(&mut self, resume: bool) {
+        let mut idle_force = false;
+        if resume {
+            eprintln!("[openkrisp] reanudación del sistema detectada");
+            if self.pipeline.is_some() {
+                self.schedule_pipeline_restart("reanudación");
+            } else if let Some(p) = self.pending_restart.as_mut() {
+                p.next_try = Instant::now();
+            } else if self.passthrough_requested {
+                idle_force = true;
+            }
+        }
+
+        if self.pending_restart.is_some() {
+            self.retry_pending_restart();
+        }
+
+        if self.pipeline.is_some() && self.pending_restart.is_none() {
+            let dead = {
+                let p = self.pipeline.as_mut().unwrap();
+                let mut d = matches!(p.capture.try_wait(), Ok(Some(_)))
+                    || matches!(p.playback.try_wait(), Ok(Some(_)));
+                if !d {
+                    for w in p.workers.iter_mut() {
+                        if matches!(w.try_wait(), Ok(Some(_))) {
+                            d = true;
+                            break;
+                        }
+                    }
+                }
+                if !d {
+                    if let Some(m) = p.monitor.as_mut() {
+                        if matches!(m.try_wait(), Ok(Some(_))) {
+                            d = true;
+                        }
+                    }
+                }
+                d
+            };
+            if dead {
+                self.schedule_pipeline_restart("proceso de audio terminó");
+            } else {
+                let link_due = self
+                    .last_link_check
+                    .map(|t| t.elapsed() >= Duration::from_secs(2))
+                    .unwrap_or(true);
+                if link_due {
+                    self.last_link_check = Some(Instant::now());
+                    self.ensure_virtual_unmuted();
+                    self.ensure_capture_unmuted(self.capture_source.as_deref());
+                    let pairs = pw_link_pairs();
+                    if !pipeline_linked(self.capture_source.as_deref(), &pairs) {
+                        self.schedule_pipeline_restart("conexiones de audio perdidas");
+                    }
+                }
+            }
+        }
+
+        if self.pipeline.is_none() && self.pending_restart.is_none() {
+            self.maintain_idle(idle_force);
         }
     }
 
@@ -1513,10 +2006,14 @@ impl Engine {
         let capture_source = self.resolve_capture_source(source.as_deref());
 
         self.ensure_loopback()?;
+        self.ensure_virtual_unmuted();
+        self.ensure_capture_unmuted(capture_source.as_deref());
         if set_default {
             if let Some(id) = prev_default {
-                if node_name_for_id(id).as_deref() != Some(MIC_NAME) {
-                    self.prev_default_source = Some(id);
+                if let Some(name) = node_name_for_id(id) {
+                    if name != MIC_NAME && !name.contains("purrfectmic") {
+                        self.prev_default_source = Some(name);
+                    }
                 }
             }
             self.default_is_virtual = false;
@@ -1526,11 +2023,16 @@ impl Engine {
         let spawned = match engine {
             "dsp" => spawn_pipeline_dsp(
                 denoiser.expect("el motor dsp siempre prepara un denoiser"),
-                capture_source,
+                capture_source.clone(),
                 fx_shared.clone(),
                 monitor,
             ),
-            _ => spawn_pipeline_worker(worker_cmds, capture_source, fx_shared.clone(), monitor),
+            _ => spawn_pipeline_worker(
+                worker_cmds,
+                capture_source.clone(),
+                fx_shared.clone(),
+                monitor,
+            ),
         };
         let pipeline = match spawned {
             Ok(p) => p,
@@ -1587,9 +2089,16 @@ impl Engine {
             self.preset = preset.to_string();
         }
         self.source = source;
+        self.capture_source = capture_source;
         self.voice_mode = voice_mode.to_string();
         self.voice_count = voice.len();
+        self.start_voice = voice;
+        self.start_voice_threshold = voice_threshold;
+        self.start_set_default = set_default;
         self.started_at = Some(Instant::now());
+        self.last_link_check = Some(Instant::now());
+        self.pending_restart = None;
+        self.idle_retry_at = None;
         Ok(())
     }
 }
@@ -1692,6 +2201,19 @@ fn handle_connection(mut stream: UnixStream, engine: &mut Engine) -> Result<bool
     Ok(quit)
 }
 
+fn clock_ns(clk: libc::clockid_t) -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(clk, &mut ts) };
+    if rc == 0 {
+        Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+    } else {
+        None
+    }
+}
+
 fn run_daemon() -> Result<()> {
     let sock = socket_path();
     if UnixStream::connect(&sock).is_ok() {
@@ -1703,25 +2225,57 @@ fn run_daemon() -> Result<()> {
     }
     let listener = UnixListener::bind(&sock)
         .with_context(|| format!("no se pudo abrir {}", sock.display()))?;
+    listener.set_nonblocking(true)?;
     let mut engine = Engine {
         engine: DEFAULT_ENGINE.to_string(),
         model: DEFAULT_MODEL.to_string(),
         preset: "podcast".to_string(),
         ..Default::default()
     };
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[openkrisp] accept: {e}");
-                continue;
+    let mut prev_boot = clock_ns(libc::CLOCK_BOOTTIME);
+    let mut prev_mono = clock_ns(libc::CLOCK_MONOTONIC);
+    loop {
+        let mut quit = false;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                    match handle_connection(stream, &mut engine) {
+                        Ok(true) => {
+                            quit = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => eprintln!("[openkrisp] conexion: {e:#}"),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("[openkrisp] accept: {e}");
+                    break;
+                }
             }
-        };
-        match handle_connection(stream, &mut engine) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(e) => eprintln!("[openkrisp] conexion: {e:#}"),
         }
+        if quit {
+            break;
+        }
+        let now_boot = clock_ns(libc::CLOCK_BOOTTIME);
+        let now_mono = clock_ns(libc::CLOCK_MONOTONIC);
+        let mut resume = false;
+        if let (Some(b), Some(m), Some(pb), Some(pm)) =
+            (now_boot, now_mono, prev_boot, prev_mono)
+        {
+            if b > pb && m > pm && (b - pb) > (m - pm).saturating_add(1_000_000_000) {
+                resume = true;
+            }
+        }
+        prev_boot = now_boot;
+        prev_mono = now_mono;
+        engine.maintain(resume);
+        thread::sleep(Duration::from_millis(120));
     }
     engine.stop_for_quit();
     let _ = fs::remove_file(&sock);

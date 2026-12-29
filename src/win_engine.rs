@@ -9,10 +9,10 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::platform::{Device, Host, Stream};
@@ -89,6 +89,60 @@ impl F32ToSample for i32 {
 impl F32ToSample for u16 {
     fn from_f32(x: f32) -> Self {
         ((x.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16
+    }
+}
+
+// ------------------------------------------------------------------ salud del audio (reanudacion)
+
+/// Milisegundos desde el inicio del proceso; sirve para detectar callbacks de audio
+/// detenidos (p. ej. tras suspender/reanudar Windows y quedar los streams WASAPI
+/// invalidados).
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(Default)]
+struct AudioHealth {
+    in_ms: AtomicU64,
+    out_ms: AtomicU64,
+    monitor_ms: AtomicU64,
+    error: AtomicBool,
+}
+
+impl AudioHealth {
+    fn new() -> Arc<Self> {
+        let now = now_ms();
+        Arc::new(Self {
+            in_ms: AtomicU64::new(now),
+            out_ms: AtomicU64::new(now),
+            monitor_ms: AtomicU64::new(now),
+            error: AtomicBool::new(false),
+        })
+    }
+
+    fn touch_in(&self) {
+        self.in_ms.store(now_ms(), Ordering::Relaxed);
+    }
+    fn touch_out(&self) {
+        self.out_ms.store(now_ms(), Ordering::Relaxed);
+    }
+    fn touch_monitor(&self) {
+        self.monitor_ms.store(now_ms(), Ordering::Relaxed);
+    }
+    fn fail(&self) {
+        self.error.store(true, Ordering::Relaxed);
+    }
+    fn stale(&self, expect_in: bool, expect_out: bool, expect_monitor: bool) -> bool {
+        if self.error.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = now_ms();
+        let limit = 2800;
+        let old = |v: &AtomicU64| now.saturating_sub(v.load(Ordering::Relaxed)) > limit;
+        (expect_in && old(&self.in_ms))
+            || (expect_out && old(&self.out_ms))
+            || (expect_monitor && old(&self.monitor_ms))
     }
 }
 
@@ -384,14 +438,19 @@ fn build_input_typed<T: SampleToF32>(
     monitor: Option<(AudioQueue, Arc<AtomicBool>)>,
     channels: usize,
     src_rate: u32,
+    health: Option<Arc<AudioHealth>>,
 ) -> Result<Stream> {
     let mut resampler = MonoResampler::new(src_rate, OUT_SR);
     let mut mono = Vec::<f32>::with_capacity(4096);
     let mut out = Vec::<f32>::with_capacity(4096);
+    let cb_health = health.clone();
     let stream = device
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _info| {
+                if let Some(h) = &cb_health {
+                    h.touch_in();
+                }
                 if data.is_empty() {
                     return;
                 }
@@ -413,7 +472,12 @@ fn build_input_typed<T: SampleToF32>(
                     }
                 }
             },
-            |e| eprintln!("[purrfectmic-win] error de captura: {e}"),
+            move |e| {
+                if let Some(h) = &health {
+                    h.fail();
+                }
+                eprintln!("[purrfectmic-win] error de captura: {e}");
+            },
             None,
         )
         .map_err(|e| anyhow!("no se pudo abrir el micrófono: {e}"))?;
@@ -424,6 +488,7 @@ fn build_capture_stream_with_monitor(
     device: &Device,
     queue: AudioQueue,
     monitor: Option<(AudioQueue, Arc<AtomicBool>)>,
+    health: Option<Arc<AudioHealth>>,
 ) -> Result<Stream> {
     let cfg = device
         .default_input_config()
@@ -438,11 +503,11 @@ fn build_capture_stream_with_monitor(
     let channels = cfg.channels() as usize;
     let config: StreamConfig = cfg.config();
     let stream = match format {
-        SampleFormat::F32 => build_input_typed::<f32>(device, config, queue, monitor, channels, rate)?,
-        SampleFormat::F64 => build_input_typed::<f64>(device, config, queue, monitor, channels, rate)?,
-        SampleFormat::I16 => build_input_typed::<i16>(device, config, queue, monitor, channels, rate)?,
-        SampleFormat::I32 => build_input_typed::<i32>(device, config, queue, monitor, channels, rate)?,
-        SampleFormat::U16 => build_input_typed::<u16>(device, config, queue, monitor, channels, rate)?,
+        SampleFormat::F32 => build_input_typed::<f32>(device, config, queue, monitor, channels, rate, health)?,
+        SampleFormat::F64 => build_input_typed::<f64>(device, config, queue, monitor, channels, rate, health)?,
+        SampleFormat::I16 => build_input_typed::<i16>(device, config, queue, monitor, channels, rate, health)?,
+        SampleFormat::I32 => build_input_typed::<i32>(device, config, queue, monitor, channels, rate, health)?,
+        SampleFormat::U16 => build_input_typed::<u16>(device, config, queue, monitor, channels, rate, health)?,
         other => bail!("formato de captura no soportado: {other:?}"),
     };
     stream
@@ -452,7 +517,7 @@ fn build_capture_stream_with_monitor(
 }
 
 fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
-    build_capture_stream_with_monitor(device, queue, None)
+    build_capture_stream_with_monitor(device, queue, None, None)
 }
 
 /// Alimenta el callback del dispositivo de salida con muestras mono a 48 kHz.
@@ -592,20 +657,42 @@ fn build_output_typed<T: F32ToSample>(
     queue: AudioQueue,
     channels: usize,
     out_rate: u32,
+    health: Option<Arc<AudioHealth>>,
+    is_monitor: bool,
 ) -> Result<Stream> {
     let mut feeder = OutFeeder::new(queue, channels, out_rate);
+    let cb_health = health.clone();
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
-            move |data: &mut [T], _info| feeder.fill(data),
-            |e| eprintln!("[purrfectmic-win] error de salida: {e}"),
+            move |data: &mut [T], _info| {
+                if let Some(h) = &cb_health {
+                    if is_monitor {
+                        h.touch_monitor();
+                    } else {
+                        h.touch_out();
+                    }
+                }
+                feeder.fill(data);
+            },
+            move |e| {
+                if let Some(h) = &health {
+                    h.fail();
+                }
+                eprintln!("[purrfectmic-win] error de salida: {e}");
+            },
             None,
         )
         .map_err(|e| anyhow!("no se pudo abrir la salida de audio: {e}"))?;
     Ok(stream)
 }
 
-fn build_output_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
+fn build_output_stream(
+    device: &Device,
+    queue: AudioQueue,
+    health: Option<Arc<AudioHealth>>,
+    is_monitor: bool,
+) -> Result<Stream> {
     let cfg = device
         .default_output_config()
         .map_err(|e| anyhow!("no se pudo leer la configuración de salida: {e}"))?;
@@ -619,11 +706,11 @@ fn build_output_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
     let channels = cfg.channels() as usize;
     let config: StreamConfig = cfg.config();
     let stream = match format {
-        SampleFormat::F32 => build_output_typed::<f32>(device, config, queue, channels, rate)?,
-        SampleFormat::F64 => build_output_typed::<f64>(device, config, queue, channels, rate)?,
-        SampleFormat::I16 => build_output_typed::<i16>(device, config, queue, channels, rate)?,
-        SampleFormat::I32 => build_output_typed::<i32>(device, config, queue, channels, rate)?,
-        SampleFormat::U16 => build_output_typed::<u16>(device, config, queue, channels, rate)?,
+        SampleFormat::F32 => build_output_typed::<f32>(device, config, queue, channels, rate, health, is_monitor)?,
+        SampleFormat::F64 => build_output_typed::<f64>(device, config, queue, channels, rate, health, is_monitor)?,
+        SampleFormat::I16 => build_output_typed::<i16>(device, config, queue, channels, rate, health, is_monitor)?,
+        SampleFormat::I32 => build_output_typed::<i32>(device, config, queue, channels, rate, health, is_monitor)?,
+        SampleFormat::U16 => build_output_typed::<u16>(device, config, queue, channels, rate, health, is_monitor)?,
         other => bail!("formato de salida no soportado: {other:?}"),
     };
     stream
@@ -1027,6 +1114,10 @@ struct ActivePipeline {
     source: Option<String>,
     voice_mode: String,
     voice_count: usize,
+    voice: Vec<String>,
+    voice_threshold: Option<f32>,
+    fx: FxConfig,
+    health: Arc<AudioHealth>,
 }
 
 /// Paso directo del micro real al adaptador virtual cuando el motor esta apagado:
@@ -1038,7 +1129,19 @@ struct RawPass {
     monitor_stream: Option<Stream>,
     monitor_queue: AudioQueue,
     monitor_enabled: Arc<AtomicBool>,
+    health: Arc<AudioHealth>,
 }
+
+/// Reinicio pendiente del motor tras una reanudacion o una perdida de streams.
+/// Se reintenta unas veces mientras el paso directo mantiene el micro disponible.
+struct PendingStart {
+    req: Value,
+    attempts: u32,
+    next_try: Instant,
+    since: Instant,
+}
+
+const MAX_RECOVERY_ATTEMPTS: u32 = 8;
 
 // ------------------------------------------------------------------ motor / IPC en proceso
 
@@ -1050,6 +1153,10 @@ struct WinEngine {
     source: Option<String>,
     monitor: bool,
     fx: FxConfig,
+    last_tick: Option<(SystemTime, Instant)>,
+    pending_start: Option<PendingStart>,
+    passthrough_retry_at: Option<Instant>,
+    passthrough_wanted: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -1088,7 +1195,7 @@ impl WinEngine {
     fn status_reply(&self) -> WinReply {
         let mut r = WinReply {
             ok: true,
-            active: self.active.is_some(),
+            active: self.active.is_some() || self.pending_start.is_some(),
             fx: Some(self.fx.clone()),
             monitor: Some(self.monitor),
             passthrough: Some(self.passthrough.is_some()),
@@ -1105,6 +1212,25 @@ impl WinEngine {
             if p.voice_count > 0 {
                 r.voice_mode = Some(p.voice_mode.clone());
                 r.voice_count = Some(p.voice_count);
+            }
+        } else if let Some(p) = &self.pending_start {
+            let s = |k: &str| p.req.get(k).and_then(Value::as_str).map(str::to_string);
+            r.engine = s("engine");
+            r.model = s("model");
+            r.preset = s("preset");
+            r.source = s("source").filter(|v| !v.is_empty());
+            r.uptime_s = Some(p.since.elapsed().as_secs());
+            r.level_in = Some(0.0);
+            r.level_out = Some(0.0);
+            let voice_len = p
+                .req
+                .get("voice")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if voice_len > 0 {
+                r.voice_mode = s("voice_mode");
+                r.voice_count = Some(voice_len);
             }
         }
         r
@@ -1151,11 +1277,13 @@ impl WinEngine {
         let queue = AudioQueue::new(OUT_SR as usize * 2);
         let monitor_queue = AudioQueue::new(OUT_SR as usize * 2);
         let monitor_enabled = Arc::new(AtomicBool::new(false));
-        let output = build_output_stream(&out_dev, queue.clone())?;
+        let health = AudioHealth::new();
+        let output = build_output_stream(&out_dev, queue.clone(), Some(health.clone()), false)?;
         let capture = build_capture_stream_with_monitor(
             &in_dev,
             queue,
             Some((monitor_queue.clone(), monitor_enabled.clone())),
+            Some(health.clone()),
         )?;
         self.passthrough = Some(RawPass {
             _capture: capture,
@@ -1163,7 +1291,9 @@ impl WinEngine {
             monitor_stream: None,
             monitor_queue,
             monitor_enabled,
+            health,
         });
+        self.passthrough_retry_at = None;
         // Si "Escucharse" estaba activo, seguir escuchando el micro crudo.
         if self.monitor {
             if let Err(e) = self.enable_passthrough_monitor() {
@@ -1183,7 +1313,9 @@ impl WinEngine {
         };
         if p.monitor_stream.is_none() {
             p.monitor_queue.clear();
-            let stream = build_output_stream(&dev, p.monitor_queue.clone())?;
+            let health = p.health.clone();
+            let stream =
+                build_output_stream(&dev, p.monitor_queue.clone(), Some(health), true)?;
             p.monitor_stream = Some(stream);
         }
         p.monitor_queue.clear();
@@ -1212,6 +1344,18 @@ impl WinEngine {
 
     fn set_source(&mut self, source: Option<String>) -> Result<()> {
         self.source = source;
+        self.passthrough_wanted = true;
+        if let Some(p) = self.pending_start.as_mut() {
+            if let Some(o) = p.req.as_object_mut() {
+                o.insert(
+                    "source".into(),
+                    self.source
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+            }
+        }
         if self.active.is_some() {
             // Con el motor activo, la fuente se cambia con "start" (reinicio en caliente).
             return Ok(());
@@ -1239,7 +1383,13 @@ impl WinEngine {
                 if need_stream {
                     let host = default_host();
                     let dev = select_default_output(&host)?;
-                    let stream = build_output_stream(&dev, queue.clone())?;
+                    let health = self.active.as_ref().unwrap().health.clone();
+                    let stream = build_output_stream(
+                        &dev,
+                        queue.clone(),
+                        Some(health),
+                        true,
+                    )?;
                     if let Some(p) = self.active.as_mut() {
                         p.monitor_stream = Some(stream);
                     }
@@ -1275,6 +1425,168 @@ impl WinEngine {
         if let Some(p) = &self.active {
             if let Ok(mut g) = p.fx_shared.lock() {
                 *g = Enhancement::new(&fx);
+            }
+        }
+        if let Some(p) = self.pending_start.as_mut() {
+            if let Some(o) = p.req.as_object_mut() {
+                if let Ok(v) = serde_json::to_value(&fx) {
+                    o.insert("fx".into(), v);
+                }
+            }
+        }
+    }
+
+    /// Arma la peticion de arranque a partir del motor activo para poder reconstruirlo
+    /// sin perder motor, modelo, filtro de voz ni mejoras.
+    fn recovery_req(&self, p: &ActivePipeline) -> Value {
+        serde_json::json!({
+            "cmd": "start",
+            "engine": p.engine,
+            "model": p.model,
+            "preset": p.preset,
+            "source": p.source,
+            "voice": p.voice,
+            "voice_mode": p.voice_mode,
+            "voice_threshold": p.voice_threshold,
+            "fx": p.fx,
+            "monitor": self.monitor,
+        })
+    }
+
+    fn queue_active_recovery(&mut self, reason: &str) {
+        let Some(p) = self.active.as_ref() else {
+            return;
+        };
+        let req = self.recovery_req(p);
+        eprintln!("[purrfectmic-win] reiniciando motor de audio ({reason})");
+        self.stop_pipeline();
+        self.pending_start = Some(PendingStart {
+            req,
+            attempts: 0,
+            next_try: Instant::now(),
+            since: Instant::now(),
+        });
+    }
+
+    fn retry_pending_start(&mut self) {
+        let Some(mut p) = self.pending_start.take() else {
+            return;
+        };
+        if Instant::now() < p.next_try {
+            self.pending_start = Some(p);
+            return;
+        }
+        p.attempts += 1;
+        if let Some(o) = p.req.as_object_mut() {
+            o.insert("monitor".into(), Value::Bool(self.monitor));
+        }
+        match self.start(&p.req) {
+            Ok(()) => {
+                eprintln!(
+                    "[purrfectmic-win] motor de audio recuperado (intento {})",
+                    p.attempts
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[purrfectmic-win] no se pudo recuperar el motor ({}/{}): {e:#}",
+                    p.attempts, MAX_RECOVERY_ATTEMPTS
+                );
+                // Mantener el micro crudo disponible mientras se reintenta.
+                if let Err(pe) = self.ensure_passthrough() {
+                    eprintln!("[purrfectmic-win] paso directo de respaldo: {pe:#}");
+                }
+                if p.attempts < MAX_RECOVERY_ATTEMPTS {
+                    p.next_try = Instant::now() + Duration::from_millis(1200);
+                    self.pending_start = Some(p);
+                } else {
+                    eprintln!(
+                        "[purrfectmic-win] se agotaron los reintentos; queda el paso directo del micro"
+                    );
+                }
+            }
+        }
+    }
+
+    fn restart_passthrough(&mut self, reason: &str) {
+        eprintln!("[purrfectmic-win] reiniciando paso directo del micro ({reason})");
+        let src = self.source.clone();
+        let want_monitor = self.monitor;
+        self.stop_passthrough();
+        self.monitor = want_monitor;
+        match self.start_passthrough(src.as_deref()) {
+            Ok(()) => self.passthrough_retry_at = None,
+            Err(e) => {
+                eprintln!("[purrfectmic-win] no se pudo reiniciar el paso directo: {e:#}");
+                self.monitor = want_monitor;
+                self.passthrough_retry_at =
+                    Some(Instant::now() + Duration::from_millis(1500));
+            }
+        }
+    }
+
+    /// Vigilancia llamada desde el sondeo de estado: detecta reanudaciones tras
+    /// suspender Windows y streams WASAPI que dejaron de entregar audio.
+    fn watchdog(&mut self) {
+        let now_wall = SystemTime::now();
+        let now_inst = Instant::now();
+        let mut resumed = false;
+        if let Some((w, i)) = self.last_tick {
+            let dw = now_wall
+                .duration_since(w)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let di = now_inst.duration_since(i).as_secs_f64();
+            if dw > di + 1.5 {
+                resumed = true;
+            }
+        }
+        self.last_tick = Some((now_wall, now_inst));
+
+        if resumed {
+            eprintln!("[purrfectmic-win] reanudación del sistema detectada");
+            if self.active.is_some() {
+                self.queue_active_recovery("reanudación");
+            } else if self.passthrough.is_some() {
+                self.restart_passthrough("reanudación");
+            }
+        }
+
+        let active_stale = self
+            .active
+            .as_ref()
+            .map(|p| {
+                let expect_monitor = self.monitor && p.monitor_stream.is_some();
+                p.health.stale(true, true, expect_monitor)
+            })
+            .unwrap_or(false);
+        if active_stale {
+            self.queue_active_recovery("stream de audio detenido");
+        }
+
+        if self.pending_start.is_some() {
+            self.retry_pending_start();
+        }
+
+        if self.active.is_none() && self.pending_start.is_none() {
+            let now = Instant::now();
+            let due = self
+                .passthrough_retry_at
+                .map(|t| now >= t)
+                .unwrap_or(true);
+            let stale = self
+                .passthrough
+                .as_ref()
+                .map(|p| {
+                    let expect_monitor = self.monitor && p.monitor_stream.is_some();
+                    p.health.stale(true, true, expect_monitor)
+                })
+                .unwrap_or(false);
+            if due && stale {
+                self.restart_passthrough("stream de audio detenido");
+            } else if due && self.passthrough.is_none() && self.passthrough_wanted {
+                // Si el paso directo fallo al iniciar o al recuperarse, reintentar.
+                self.restart_passthrough("paso directo ausente");
             }
         }
     }
@@ -1356,7 +1668,18 @@ impl WinEngine {
 
         let res = resolve_resources(&engine, &model)?;
         let host = default_host();
-        let in_dev = select_input_device(&host, source.as_deref())?;
+        let in_dev = match select_input_device(&host, source.as_deref()) {
+            Ok(dev) => dev,
+            Err(e) if source.is_some() => {
+                // El micro elegido pudo desaparecer tras suspender/reanudar: usar el
+                // predeterminado real para no dejar el micro virtual en silencio.
+                eprintln!(
+                    "[purrfectmic-win] micro seleccionado no disponible ({e:#}); usando el predeterminado"
+                );
+                select_input_device(&host, None)?
+            }
+            Err(e) => return Err(e),
+        };
         let virtual_dev = select_virtual_output(&host)?;
 
         let capture_q = AudioQueue::new(OUT_SR as usize * 2);
@@ -1448,7 +1771,13 @@ impl WinEngine {
             }
         }
 
-        let capture_stream = match build_capture_stream(&in_dev, capture_q) {
+        let health = AudioHealth::new();
+        let capture_stream = match build_capture_stream_with_monitor(
+            &in_dev,
+            capture_q,
+            None,
+            Some(health.clone()),
+        ) {
             Ok(s) => s,
             Err(e) => {
                 stop.store(true, Ordering::SeqCst);
@@ -1456,7 +1785,12 @@ impl WinEngine {
                 return Err(e);
             }
         };
-        let output_stream = match build_output_stream(&virtual_dev, virtual_q) {
+        let output_stream = match build_output_stream(
+            &virtual_dev,
+            virtual_q,
+            Some(health.clone()),
+            false,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 stop.store(true, Ordering::SeqCst);
@@ -1467,8 +1801,11 @@ impl WinEngine {
         };
 
         let monitor_stream = if monitor {
+            let health_mon = health.clone();
             match select_default_output(&host)
-                .and_then(|dev| build_output_stream(&dev, monitor_q.clone()))
+                .and_then(|dev| {
+                    build_output_stream(&dev, monitor_q.clone(), Some(health_mon), true)
+                })
             {
                 Ok(s) => {
                     monitor_enabled.store(true, Ordering::SeqCst);
@@ -1504,6 +1841,10 @@ impl WinEngine {
             source: source.clone(),
             voice_mode: voice_mode.clone(),
             voice_count: voice.len(),
+            voice: voice.clone(),
+            voice_threshold,
+            fx: fx.clone(),
+            health,
         });
         self.monitor = monitor_on;
         Ok(())
@@ -1512,21 +1853,27 @@ impl WinEngine {
     fn handle(&mut self, req: &Value) -> WinReply {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
-            "start" => match self.start(req) {
-                Ok(()) => self.status_reply(),
-                Err(e) => {
-                    // Aunque el motor falle al arrancar, el adaptador sigue pasando el micro
-                    // crudo. "Escucharse" se apaga (la UI tambien lo apaga al recibir el error).
-                    self.monitor = false;
-                    if let Err(pe) = self.ensure_passthrough() {
-                        eprintln!("[purrfectmic-win] paso directo: {pe:#}");
+            "start" => {
+                self.pending_start = None;
+                self.passthrough_retry_at = None;
+                match self.start(req) {
+                    Ok(()) => self.status_reply(),
+                    Err(e) => {
+                        // Aunque el motor falle al arrancar, el adaptador sigue pasando el micro
+                        // crudo. "Escucharse" se apaga (la UI tambien lo apaga al recibir el error).
+                        self.monitor = false;
+                        if let Err(pe) = self.ensure_passthrough() {
+                            eprintln!("[purrfectmic-win] paso directo: {pe:#}");
+                        }
+                        self.error_reply(format!("{e:#}"))
                     }
-                    self.error_reply(format!("{e:#}"))
                 }
-            },
+            }
             "stop" => {
                 // Al apagar el motor se mantiene "Escucharse" si estaba activo: ahora se
                 // monitorea el micro crudo a traves del paso directo.
+                self.pending_start = None;
+                self.passthrough_retry_at = None;
                 self.stop_pipeline();
                 if let Err(e) = self.ensure_passthrough() {
                     eprintln!("[purrfectmic-win] paso directo: {e:#}");
@@ -1567,8 +1914,12 @@ impl WinEngine {
                     Err(e) => self.error_reply(format!("no se pudo cambiar Escucharse: {e:#}")),
                 }
             }
-            "status" => self.status_reply(),
+            "status" => {
+                self.watchdog();
+                self.status_reply()
+            }
             "quit" => {
+                self.pending_start = None;
                 self.stop_all();
                 self.status_reply()
             }
