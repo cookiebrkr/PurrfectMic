@@ -693,17 +693,18 @@ export component AppWindow inherits Window {
 
         // Interruptor GPU/CPU para DPDFNet8 (a la derecha de MOTOR). Por defecto GPU.
         if State.show-gpu : Switch {
-            x: 224px;
+            x: 276px;
             y: 162px;
             enabled: !State.busy && State.engine == "dpdf";
             checked <=> State.gpu-enabled;
             toggled(v) => { Actions.gpu-changed(v); }
         }
         if State.show-gpu : Text {
-            x: 268px;
+            x: 320px;
             y: 163px;
             width: 100px;
             height: 18px;
+            horizontal-alignment: right;
             vertical-alignment: center;
             text: "Modo GPU";
             font-size: 12.5px;
@@ -765,17 +766,18 @@ export component AppWindow inherits Window {
         }
 
         Switch {
-            x: 224px;
+            x: 300px;
             y: 239px;
             enabled: !State.busy;
             checked <=> State.monitor-enabled;
             toggled(v) => { Actions.monitor-changed(v); }
         }
         Text {
-            x: 268px;
+            x: 344px;
             y: 240px;
             width: 76px;
             height: 18px;
+            horizontal-alignment: right;
             vertical-alignment: center;
             text: "Escucharse";
             font-size: 12px;
@@ -783,7 +785,7 @@ export component AppWindow inherits Window {
             color: State.monitor-enabled ? Theme.accent : Theme.text-2;
         }
         Rectangle {
-            x: 350px;
+            x: 224px;
             y: 240px;
             width: 70px;
             height: 18px;
