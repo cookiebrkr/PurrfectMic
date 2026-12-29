@@ -691,16 +691,9 @@ export component AppWindow inherits Window {
             color: Theme.muted;
         }
 
-        // Interruptor GPU/CPU para DPDFNet8 (alineado con el de Escucharse). Por defecto GPU.
-        if State.show-gpu : Switch {
-            x: 306px;
-            y: 162px;
-            enabled: !State.busy && State.engine == "dpdf";
-            checked <=> State.gpu-enabled;
-            toggled(v) => { Actions.gpu-changed(v); }
-        }
+        // Interruptor GPU/CPU para DPDFNet8 a la derecha de su texto, alineado con Escucharse.
         if State.show-gpu : Text {
-            x: 350px;
+            x: 306px;
             y: 163px;
             width: 70px;
             height: 18px;
@@ -711,6 +704,13 @@ export component AppWindow inherits Window {
             font-weight: 500;
             color: State.gpu-enabled && State.engine == "dpdf" ? Theme.accent : Theme.text-2;
             opacity: State.engine == "dpdf" ? 1 : 0.55;
+        }
+        if State.show-gpu : Switch {
+            x: 383px;
+            y: 162px;
+            enabled: !State.busy && State.engine == "dpdf";
+            checked <=> State.gpu-enabled;
+            toggled(v) => { Actions.gpu-changed(v); }
         }
 
         // Mismas pildoras que el selector de microfono (contenedor 400x32 + SegmentOneLine).
@@ -765,15 +765,8 @@ export component AppWindow inherits Window {
             color: Theme.muted;
         }
 
-        Switch {
-            x: 306px;
-            y: 239px;
-            enabled: !State.busy;
-            checked <=> State.monitor-enabled;
-            toggled(v) => { Actions.monitor-changed(v); }
-        }
         Text {
-            x: 350px;
+            x: 306px;
             y: 240px;
             width: 70px;
             height: 18px;
@@ -783,6 +776,13 @@ export component AppWindow inherits Window {
             font-size: 12.5px;
             font-weight: 500;
             color: State.monitor-enabled ? Theme.accent : Theme.text-2;
+        }
+        Switch {
+            x: 383px;
+            y: 239px;
+            enabled: !State.busy;
+            checked <=> State.monitor-enabled;
+            toggled(v) => { Actions.monitor-changed(v); }
         }
 
         // Barra de microfono: Predeterminado + favoritos + actualizar + boton "+".
