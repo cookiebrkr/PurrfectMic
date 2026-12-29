@@ -20,3 +20,5 @@ __pycache__
 /dist_windows
 
 /.cache
+
+/dist_linux

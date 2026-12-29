@@ -112,6 +112,22 @@ En una prueba con voz sintética el motor procesó el audio y lo entregó en los
 
 En Linux el audio pasa por PipeWire. El daemon `openkrisp` atiende por el socket `$XDG_RUNTIME_DIR/openkrisp.sock` (JSON por línea) y registra en `~/.local/state/openkrisp/daemon.log`.
 
+### Instalar desde Releases
+
+Descarga `PurrfectMic-linux-x86_64.tar.gz` de la última release:
+https://github.com/cookiebrkr/PurrfectMic/releases/latest
+
+```bash
+tar -xzf PurrfectMic-linux-x86_64.tar.gz
+cd PurrfectMic
+./install.sh
+purrfectmic-ui
+```
+
+El paquete incluye los binarios, el runtime de ONNX Runtime/OpenVINO/sherpa-onnx y los modelos, así que no hace falta compilar ni Python. El instalador deja `~/.local/bin/purrfectmic-ui`, `~/.local/bin/openkrisp` y la entrada de menú **PurrfectMic**. La app comprueba automáticamente si hay una release nueva; al pulsar el icono de actualizar abre la página de la release en el navegador.
+
+Para generar el paquete: `scripts/build-linux-dist.sh`.
+
 ### Uso
 
 ```bash
@@ -154,7 +170,7 @@ Está pensado para turnos de palabra sin voces encimadas. Tarda 1 o 2 s en detec
 
 ### Interfaz
 
-La interfaz está en `ui/openkrisp.slint` y `src/bin/openkrisp-ui.rs` (Slint 1.19 con winit y femtovg, con renderizado por software como respaldo). Tiene botón de encendido, medidores, selector de motor (DPDFNet8 o DFN3), selector de micrófono de PipeWire con botón Actualizar, pestaña "Mejoras de voz" (Ganancia -12..+50 dB, Cuerpo/Claridad/Aire ±6 dB, Compresión 0-100 %, Limitador -1 dBFS, Restablecer) y, en Linux, pestaña "Filtro de voz" para añadir WAV con kdialog/zenity o grabar 8 s con pw-record. También tiene avisos flotantes y bandeja del sistema.
+La interfaz está en `ui/openkrisp.slint` y `src/bin/openkrisp-ui.rs` (Slint 1.19 con winit y femtovg, con renderizado por software como respaldo). Tiene botón de encendido, medidores, selector de motor (DPDFNet8 o DFN3), selector de micrófono de PipeWire con botón de icono para actualizar (a la izquierda de "+"), pestaña "Mejoras de voz" (Ganancia -12..+50 dB, Cuerpo/Claridad/Aire ±6 dB, Compresión 0-100 %, Limitador -1 dBFS, Restablecer) y, en Linux, pestaña "Filtro de voz" para añadir WAV con kdialog/zenity o grabar 8 s con pw-record. También tiene avisos flotantes y bandeja del sistema.
 
 La interfaz es la misma que en Windows: cabecera con botón "?" de ayuda (latencias y explicación de los controles), **Modo GPU** a la derecha de MOTOR, selector de motor con píldoras unificadas, selector de micrófono con **favoritos** (botón "+" abre la lista completa con nombres completos y, si hay duplicados, numerados; la estrella fija el micro en la barra y lo usa; se guarda en `ui.json`), barra de "Escucharse" en la fila del micrófono, pie con versión y actualizador, y sin contador de tiempo al aire. En Linux se mantiene además visible la pestaña "Filtro de voz".
 

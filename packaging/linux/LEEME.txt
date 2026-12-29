@@ -1,0 +1,22 @@
+PurrfectMic para Linux (x86_64)
+
+Requisitos:
+- PipeWire con pw-loopback, pw-cat y wpctl (PipeWire + WirePlumber)
+- curl para comprobar actualizaciones
+- xdg-open para abrir la pagina de descargas de una version nueva
+
+Instalacion:
+  tar -xzf PurrfectMic-linux-x86_64.tar.gz
+  cd PurrfectMic
+  ./install.sh
+  purrfectmic-ui
+
+El instalador crea ~/.local/bin/purrfectmic-ui, ~/.local/bin/openkrisp y la
+entrada de menu "PurrfectMic". La carpeta descomprimida puede quedarse donde
+este (por ejemplo en ~/PurrfectMic); el lanzador usa esa carpeta.
+
+CLI:
+  openkrisp on | status | off | quit
+
+La configuracion se guarda en ~/.config/openkrisp/ui.json y los registros del
+daemon en ~/.local/state/openkrisp/daemon.log.
