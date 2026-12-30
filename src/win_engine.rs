@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::platform::{Device, Host, Stream};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
+use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -484,6 +484,13 @@ fn build_input_typed<T: SampleToF32>(
     Ok(stream)
 }
 
+/// Buffer WASAPI corto (10 ms). En WASAPI compartido el periodo de callback lo fija el
+/// dispositivo, pero el tamaño de buffer por defecto puede ser mucho mayor y añadir
+/// latencia; pedimos 10 ms y caemos al valor por defecto si el dispositivo lo rechaza.
+fn low_latency_buffer_frames(rate: u32) -> u32 {
+    ((rate as u64 * 10 + 500) / 1000).max(64) as u32
+}
+
 fn build_capture_stream_with_monitor(
     device: &Device,
     queue: AudioQueue,
@@ -501,19 +508,41 @@ fn build_capture_stream_with_monitor(
     let format = cfg.sample_format();
     let rate = cfg.sample_rate();
     let channels = cfg.channels() as usize;
-    let config: StreamConfig = cfg.config();
-    let stream = match format {
-        SampleFormat::F32 => build_input_typed::<f32>(device, config, queue, monitor, channels, rate, health)?,
-        SampleFormat::F64 => build_input_typed::<f64>(device, config, queue, monitor, channels, rate, health)?,
-        SampleFormat::I16 => build_input_typed::<i16>(device, config, queue, monitor, channels, rate, health)?,
-        SampleFormat::I32 => build_input_typed::<i32>(device, config, queue, monitor, channels, rate, health)?,
-        SampleFormat::U16 => build_input_typed::<u16>(device, config, queue, monitor, channels, rate, health)?,
-        other => bail!("formato de captura no soportado: {other:?}"),
-    };
-    stream
-        .play()
-        .map_err(|e| anyhow!("no se pudo iniciar la captura: {e}"))?;
-    Ok(stream)
+    let mut last_err = None;
+    for attempt in 0..2 {
+        let mut config: StreamConfig = cfg.config();
+        if attempt == 0 {
+            config.buffer_size = BufferSize::Fixed(low_latency_buffer_frames(rate));
+        }
+        let q = queue.clone();
+        let mon = monitor.clone();
+        let h = health.clone();
+        let res = (|| -> Result<Stream> {
+            let stream = match format {
+                SampleFormat::F32 => build_input_typed::<f32>(device, config, q, mon, channels, rate, h)?,
+                SampleFormat::F64 => build_input_typed::<f64>(device, config, q, mon, channels, rate, h)?,
+                SampleFormat::I16 => build_input_typed::<i16>(device, config, q, mon, channels, rate, h)?,
+                SampleFormat::I32 => build_input_typed::<i32>(device, config, q, mon, channels, rate, h)?,
+                SampleFormat::U16 => build_input_typed::<u16>(device, config, q, mon, channels, rate, h)?,
+                other => bail!("formato de captura no soportado: {other:?}"),
+            };
+            stream
+                .play()
+                .map_err(|e| anyhow!("no se pudo iniciar la captura: {e}"))?;
+            Ok(stream)
+        })();
+        match res {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                if attempt == 0 {
+                    last_err = Some(e);
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("no se pudo abrir el micrófono")))
 }
 
 fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
@@ -522,7 +551,7 @@ fn build_capture_stream(device: &Device, queue: AudioQueue) -> Result<Stream> {
 
 /// Alimenta el callback del dispositivo de salida con muestras mono a 48 kHz.
 ///
-/// Antes de empezar a sonar espera a tener un colchón (~30 ms) para no quedarse sin
+/// Antes de empezar a sonar espera a tener un colchón (~20 ms) para no quedarse sin
 /// datos por el jitter de los callbacks. Si el reloj del dispositivo de salida no es
 /// exactamente igual al del micro, ajusta muy suavemente la relación del resampler
 /// para que el colchón ni se vacíe (cortes) ni crezca sin límite.
@@ -556,7 +585,7 @@ impl OutFeeder {
             scratch_out: Vec::with_capacity(2048),
             base_ratio,
             corr: 0.0,
-            prefill: (OUT_SR as usize / 1000) * 30,
+            prefill: (OUT_SR as usize / 1000) * 20,
             primed: false,
         }
     }
@@ -571,15 +600,15 @@ impl OutFeeder {
     /// Saca un bloque de la cola, lo resamplea y lo agrega a `pending`.
     /// Devuelve false si la cola está vacía.
     fn pull_chunk(&mut self, target: usize) -> bool {
+        // Control suave de deriva: el nivel del colchón es la integral de la diferencia
+        // de relojes entre el micro y la salida. Si está por encima del objetivo se
+        // consume un poco más rápido (ratio mayor) y si está por debajo, más lento.
+        let level = self.buffered_source() as f64;
         self.scratch_in.clear();
         let got = self.queue.drain_up_to(Self::CHUNK, &mut self.scratch_in);
         if got == 0 {
             return false;
         }
-        // Control suave de deriva: el nivel del colchón es la integral de la diferencia
-        // de relojes entre el micro y la salida. Si está por encima del objetivo se
-        // consume un poco más rápido (ratio mayor) y si está por debajo, más lento.
-        let level = self.buffered_source() as f64;
         let err = (level - target as f64) / target.max(1) as f64;
         let desired = (err * 0.004).clamp(-0.004, 0.004);
         self.corr += (desired - self.corr) * 0.1;
@@ -619,16 +648,14 @@ impl OutFeeder {
                 return;
             }
             self.primed = true;
-        } else {
-            // Mantener el colchón en el objetivo.
-            let mut guard = 0;
-            while (self.buffered_source() + 4 < target || self.pending.len() < frames)
-                && guard < 64
-            {
-                guard += 1;
-                if !self.pull_chunk(target) {
-                    break;
-                }
+        }
+        // Pasar todo lo disponible de la cola a pending para que el control de deriva y
+        // el chequeo de underrun trabajen sobre el audio realmente listo para sonar.
+        let mut guard = 0;
+        while guard < 64 && self.queue.len() > 0 {
+            guard += 1;
+            if !self.pull_chunk(target) {
+                break;
             }
         }
         if self.pending.len() < frames {
@@ -704,19 +731,40 @@ fn build_output_stream(
     let format = cfg.sample_format();
     let rate = cfg.sample_rate();
     let channels = cfg.channels() as usize;
-    let config: StreamConfig = cfg.config();
-    let stream = match format {
-        SampleFormat::F32 => build_output_typed::<f32>(device, config, queue, channels, rate, health, is_monitor)?,
-        SampleFormat::F64 => build_output_typed::<f64>(device, config, queue, channels, rate, health, is_monitor)?,
-        SampleFormat::I16 => build_output_typed::<i16>(device, config, queue, channels, rate, health, is_monitor)?,
-        SampleFormat::I32 => build_output_typed::<i32>(device, config, queue, channels, rate, health, is_monitor)?,
-        SampleFormat::U16 => build_output_typed::<u16>(device, config, queue, channels, rate, health, is_monitor)?,
-        other => bail!("formato de salida no soportado: {other:?}"),
-    };
-    stream
-        .play()
-        .map_err(|e| anyhow!("no se pudo iniciar la salida de audio: {e}"))?;
-    Ok(stream)
+    let mut last_err = None;
+    for attempt in 0..2 {
+        let mut config: StreamConfig = cfg.config();
+        if attempt == 0 {
+            config.buffer_size = BufferSize::Fixed(low_latency_buffer_frames(rate));
+        }
+        let q = queue.clone();
+        let h = health.clone();
+        let res = (|| -> Result<Stream> {
+            let stream = match format {
+                SampleFormat::F32 => build_output_typed::<f32>(device, config, q, channels, rate, h, is_monitor)?,
+                SampleFormat::F64 => build_output_typed::<f64>(device, config, q, channels, rate, h, is_monitor)?,
+                SampleFormat::I16 => build_output_typed::<i16>(device, config, q, channels, rate, h, is_monitor)?,
+                SampleFormat::I32 => build_output_typed::<i32>(device, config, q, channels, rate, h, is_monitor)?,
+                SampleFormat::U16 => build_output_typed::<u16>(device, config, q, channels, rate, h, is_monitor)?,
+                other => bail!("formato de salida no soportado: {other:?}"),
+            };
+            stream
+                .play()
+                .map_err(|e| anyhow!("no se pudo iniciar la salida de audio: {e}"))?;
+            Ok(stream)
+        })();
+        match res {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                if attempt == 0 {
+                    last_err = Some(e);
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("no se pudo abrir la salida de audio")))
 }
 
 // ------------------------------------------------------------------ recursos y rutas
@@ -1047,7 +1095,7 @@ impl Processor {
                 break;
             }
             if !self.capture.pop_exact(FRAME, &mut block) {
-                thread::sleep(Duration::from_millis(2));
+                thread::sleep(Duration::from_millis(1));
                 continue;
             }
             let rms_in = Levels::rms(&block);
