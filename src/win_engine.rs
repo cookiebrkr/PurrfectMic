@@ -7,10 +7,12 @@
 //! que expone "PurrfectMic Mic" como microfono virtual para el resto del sistema.
 //! Si el endpoint renombrado no existe, se usa "CABLE Input" de VB-CABLE como respaldo.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Once, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -148,9 +150,14 @@ impl AudioHealth {
 
 // ------------------------------------------------------------------ cola de audio
 
+// En modo en vivo nunca conviene encolar mas de 100 ms: si el procesado se retrasa,
+// es mejor descartar audio viejo que acumular un retraso de segundos.
+const LIVE_QUEUE_MAX: usize = (OUT_SR as usize / 1000) * 100;
+
 #[derive(Clone)]
 struct AudioQueue {
     buf: Arc<Mutex<VecDeque<f32>>>,
+    ready: Arc<Condvar>,
     max: usize,
 }
 
@@ -158,32 +165,49 @@ impl AudioQueue {
     fn new(max: usize) -> Self {
         Self {
             buf: Arc::new(Mutex::new(VecDeque::new())),
+            ready: Arc::new(Condvar::new()),
             max,
         }
+    }
+    fn len(&self) -> usize {
+        self.buf.lock().map(|q| q.len()).unwrap_or(0)
     }
     fn push(&self, samples: &[f32]) {
         if samples.is_empty() {
             return;
         }
-        if let Ok(mut q) = self.buf.lock() {
-            q.extend(samples.iter().copied());
-            let len = q.len();
-            if len > self.max {
-                let drop_n = len - self.max;
-                q.drain(..drop_n);
+        {
+            if let Ok(mut q) = self.buf.lock() {
+                q.extend(samples.iter().copied());
+                let len = q.len();
+                if len > self.max {
+                    let drop_n = len - self.max;
+                    q.drain(..drop_n);
+                }
             }
         }
+        self.ready.notify_all();
     }
-    fn pop_exact(&self, n: usize, out: &mut Vec<f32>) -> bool {
+    /// Espera sin sondeo periodico hasta tener un bloque completo o hasta que se pida parar.
+    fn wait_exact(&self, n: usize, out: &mut Vec<f32>, stop: &AtomicBool) -> bool {
         let Ok(mut q) = self.buf.lock() else {
             return false;
         };
-        if q.len() < n {
-            return false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if q.len() >= n {
+                out.clear();
+                out.extend(q.drain(..n));
+                return true;
+            }
+            let (guard, _) = match self.ready.wait_timeout(q, Duration::from_millis(20)) {
+                Ok(v) => v,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            q = guard;
         }
-        out.clear();
-        out.extend(q.drain(..n));
-        true
     }
     fn drain_up_to(&self, max: usize, out: &mut Vec<f32>) -> usize {
         let Ok(mut q) = self.buf.lock() else {
@@ -198,9 +222,63 @@ impl AudioQueue {
             q.clear();
         }
     }
-    fn len(&self) -> usize {
-        self.buf.lock().map(|q| q.len()).unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ prioridad / Windows
+
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetCurrentThread() -> *mut c_void;
+    fn SetThreadPriority(h_thread: *mut c_void, priority: i32) -> i32;
+    fn SetPriorityClass(h_process: *mut c_void, priority: u32) -> i32;
+    fn SetProcessInformation(
+        h_process: *mut c_void,
+        info_class: u32,
+        info: *mut c_void,
+        info_size: u32,
+    ) -> i32;
+}
+
+/// Windows puede aplicar Power Throttling / EcoQoS al proceso cuando la ventana queda
+/// minimizada, bajando el ritmo del hilo de procesado y acumulando retraso. Lo desactivamos.
+fn disable_power_throttling() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut state = ProcessPowerThrottlingState {
+            version: 1,
+            control_mask: 0x1 | 0x4, // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION
+            state_mask: 0,
+        };
+        SetProcessInformation(
+            GetCurrentProcess(),
+            4, // ProcessPowerThrottling
+            &mut state as *mut _ as *mut c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+        SetPriorityClass(GetCurrentProcess(), 0x8000); // ABOVE_NORMAL_PRIORITY_CLASS
+    });
+}
+
+fn boost_current_thread(priority: i32) {
+    thread_local! {
+        static DONE: Cell<bool> = Cell::new(false);
     }
+    DONE.with(|done| {
+        if !done.get() {
+            done.set(true);
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), priority);
+            }
+        }
+    });
 }
 
 // ------------------------------------------------------------------ resampleo continuo
@@ -448,6 +526,7 @@ fn build_input_typed<T: SampleToF32>(
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _info| {
+                boost_current_thread(15); // THREAD_PRIORITY_TIME_CRITICAL
                 if let Some(h) = &cb_health {
                     h.touch_in();
                 }
@@ -658,6 +737,14 @@ impl OutFeeder {
                 break;
             }
         }
+        // Tope duro de latencia: si por un paron del dispositivo se acumulo audio viejo,
+        // descartarlo y quedarnos con lo mas reciente.
+        let target_out = ((target as f64) / self.base_ratio.max(0.001)) as usize;
+        let max_pending = target_out.max(frames) + frames * 2;
+        if self.pending.len() > max_pending {
+            let drop_n = self.pending.len() - max_pending;
+            self.pending.drain(..drop_n);
+        }
         if self.pending.len() < frames {
             // Underrun: silencio breve y se vuelve a llenar el colchón antes de sonar de
             // nuevo (evita chasquidos por huecos a mitad de un bloque).
@@ -693,6 +780,7 @@ fn build_output_typed<T: F32ToSample>(
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _info| {
+                boost_current_thread(15); // THREAD_PRIORITY_TIME_CRITICAL
                 if let Some(h) = &cb_health {
                     if is_monitor {
                         h.touch_monitor();
@@ -1091,12 +1179,8 @@ impl Processor {
         let mut block = Vec::<f32>::with_capacity(FRAME);
         let mut dpdf_out = Vec::<f32>::new();
         loop {
-            if self.stop.load(Ordering::Relaxed) {
+            if !self.capture.wait_exact(FRAME, &mut block, &self.stop) {
                 break;
-            }
-            if !self.capture.pop_exact(FRAME, &mut block) {
-                thread::sleep(Duration::from_millis(1));
-                continue;
             }
             let rms_in = Levels::rms(&block);
             let prev_in = Levels::get(&self.levels.rms_in);
@@ -1322,8 +1406,8 @@ impl WinEngine {
             Err(e) => return Err(e),
         };
         let out_dev = select_virtual_output(&host)?;
-        let queue = AudioQueue::new(OUT_SR as usize * 2);
-        let monitor_queue = AudioQueue::new(OUT_SR as usize * 2);
+        let queue = AudioQueue::new(LIVE_QUEUE_MAX);
+        let monitor_queue = AudioQueue::new(LIVE_QUEUE_MAX);
         let monitor_enabled = Arc::new(AtomicBool::new(false));
         let health = AudioHealth::new();
         let output = build_output_stream(&out_dev, queue.clone(), Some(health.clone()), false)?;
@@ -1730,9 +1814,9 @@ impl WinEngine {
         };
         let virtual_dev = select_virtual_output(&host)?;
 
-        let capture_q = AudioQueue::new(OUT_SR as usize * 2);
-        let virtual_q = AudioQueue::new(OUT_SR as usize * 2);
-        let monitor_q = AudioQueue::new(OUT_SR as usize * 2);
+        let capture_q = AudioQueue::new(LIVE_QUEUE_MAX);
+        let virtual_q = AudioQueue::new(LIVE_QUEUE_MAX);
+        let monitor_q = AudioQueue::new(LIVE_QUEUE_MAX);
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_enabled = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Levels::default());
@@ -1751,7 +1835,9 @@ impl WinEngine {
         let th_monitor_enabled = monitor_enabled.clone();
         let th_levels = levels.clone();
         let th_fx = fx_shared.clone();
+        disable_power_throttling();
         let thread = thread::spawn(move || {
+            boost_current_thread(2); // THREAD_PRIORITY_HIGHEST
             let built = (|| -> Result<Processor> {
                 let is_dpdf = th_engine == "dpdf" || th_engine == "gpu";
                 let (dpdf, denoiser) = if is_dpdf {
@@ -1979,6 +2065,7 @@ impl WinEngine {
 static ENGINE: OnceLock<Mutex<WinEngine>> = OnceLock::new();
 
 pub fn handle_request(req: Value, _timeout: Duration) -> Result<Value> {
+    disable_power_throttling();
     let engine = ENGINE.get_or_init(|| Mutex::new(WinEngine::default()));
     let mut guard = engine
         .lock()
