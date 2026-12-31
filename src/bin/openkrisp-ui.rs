@@ -1253,6 +1253,18 @@ fn spawn_workers(
 // ------------------------------------------------------------------ main
 
 fn main() {
+    // En Windows usar el renderizador por software de Slint: la interfaz consume 0% de GPU
+    // y toda la GPU queda libre para el motor (o en reposo). El backend winit sigue igual.
+    #[cfg(windows)]
+    {
+        if let Err(e) = slint::BackendSelector::new()
+            .backend_name("winit".to_string())
+            .renderer_name("software".to_string())
+            .select()
+        {
+            eprintln!("[purrfectmic-ui] no se pudo seleccionar renderizador software: {e}");
+        }
+    }
     let mut pairs = list_sources();
     if pairs.is_empty() {
         // reintento unico por si el audio del sistema estaba arrancando
@@ -1813,21 +1825,36 @@ fn main() {
             while let Ok(ev) = ev_rx.try_recv() {
                 match ev {
                     UiEvent::Status(reply) => {
+                        // Si la ventana esta oculta o minimizada no hace falta repintar la UI.
+                        let visible = ui.window().is_visible() && !ui.window().is_minimized();
+                        if !visible {
+                            continue;
+                        }
                         let s = ui.global::<State>();
-                        if !s.get_busy() {
+                        if !s.get_busy() && s.get_active() != reply.active {
                             s.set_active(reply.active);
-                            if reply.active {
-                                if let Some(e) = &reply.engine {
+                        }
+                        if !s.get_busy() && reply.active {
+                            if let Some(e) = &reply.engine {
+                                if s.get_engine().as_str() != e.as_str() {
                                     sync_engine_state(&s, e.as_str());
                                 }
                             }
                         }
-                        if reply.active {
-                            s.set_level_in(level_to_ui(reply.level_in.unwrap_or(0.0)));
-                            s.set_level_out(level_to_ui(reply.level_out.unwrap_or(0.0)));
+                        let (li, lo) = if reply.active {
+                            (
+                                level_to_ui(reply.level_in.unwrap_or(0.0)),
+                                level_to_ui(reply.level_out.unwrap_or(0.0)),
+                            )
                         } else {
-                            s.set_level_in(0.0);
-                            s.set_level_out(0.0);
+                            (0.0, 0.0)
+                        };
+                        // Solo escribir propiedades si cambian: evita repintados continuos en reposo.
+                        if (s.get_level_in() - li).abs() > 0.0005 {
+                            s.set_level_in(li);
+                        }
+                        if (s.get_level_out() - lo).abs() > 0.0005 {
+                            s.set_level_out(lo);
                         }
                     }
                     UiEvent::StartDone(res) => {
